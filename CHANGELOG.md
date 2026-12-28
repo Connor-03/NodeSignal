@@ -150,8 +150,9 @@ ones that mattered most:
 - The console page runs one script with a fresh nonce on every load; inline
   handlers are gone.
 - New tests: `tests/overlay.test.js` (the whole path above, with real daemons
-  and a mock node), `tests/regress15.test.js` (one test per daemon finding,
-  each fails on 1.4.0), and many more in the existing suites.
+  and a mock node), `tests/regress15.test.js` (nearly every daemon finding,
+  each test failing on the code before its fix), and many more in the
+  existing suites.
 
 ## 1.4.0 (2026-10-31)
 
