@@ -9,7 +9,7 @@
 // held at, user agents, room names and members, introductions, release notes)
 // with quotes and an <img onerror> that counts a hit in window.__xss. The
 // test opens every view, every conversation, every room and the status
-// drawer, and fails on any hit or any injected element.
+// page, and fails on any hit or any injected element.
 // Found by it: a message held at a mailbox showed the mailbox operator's nick
 // without escaping (1.4 review).
 'use strict';
@@ -57,7 +57,7 @@ const t = async (name, fn) => { try { await fn(); console.log('  ok   ' + name);
         assert(ids.length >= 4);
         for (const id of ids) { await pg.evaluate((x) => openChat(x), id); await pg.waitForTimeout(60); await clean(pg, 'chat ' + id); }
         await pg.evaluate(() => openChat(state.peers.find((p) => p.host === '198.51.100.77').id)); await pg.waitForTimeout(60);
-        const held = await pg.evaluate(() => document.body.innerText.includes('held at mailbox-operator\'"><img'));
+        const held = await pg.evaluate(() => document.body.innerText.includes('sealed at mailbox-operator\'"><img'));
         assert(held, 'the held message shows the mailbox, as text');
       });
       await t(`${tag}: peer cards and tooltips for node peers`, async () => {
@@ -72,9 +72,8 @@ const t = async (name, fn) => { try { await fn(); console.log('  ok   ' + name);
         await pg.evaluate(() => switchTab('rooms'));
         for (const r of rooms) { await pg.evaluate((x) => openRoom(x), r); await pg.waitForTimeout(80); await clean(pg, 'room ' + r); }
       });
-      await t(`${tag}: status drawer, update notes, share and add dialogs`, async () => {
-        await pg.evaluate(() => toggleDrawer(true)); await pg.waitForTimeout(150); await clean(pg, 'drawer');
-        await pg.evaluate(() => toggleDrawer(false));
+      await t(`${tag}: status page, update notes, share and add dialogs`, async () => {
+        await pg.evaluate(() => switchTab('status')); await pg.waitForTimeout(150); await clean(pg, 'status');
         await pg.evaluate(() => { switchTab('peers'); openAdd(); }); await pg.waitForTimeout(100); await clean(pg, 'add');
         await pg.keyboard.press('Escape');
         await pg.evaluate(() => openShare()); await pg.waitForTimeout(150); await clean(pg, 'share');

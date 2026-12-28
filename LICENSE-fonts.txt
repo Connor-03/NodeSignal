@@ -1,9 +1,8 @@
 Fonts embedded in nodesignal.html (the operator console), latin subsets as
-served by Google Fonts, unmodified. All three are under the SIL Open Font
-License 1.1, copied below.
+served by Google Fonts, unmodified. Both are under the SIL Open Font License
+1.1, copied below.
 
-Space Grotesk: Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
-Inter: Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+IBM Plex Sans: Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
 IBM Plex Mono: Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.

@@ -54,7 +54,7 @@ const WEB_SET = [
   ['desktop-share', 1280],
   ['phone-chat', 540],
 ];
-const WEBP_Q = Number(process.env.WEBP_Q || 0.7);
+const WEBP_Q = Number(process.env.WEBP_Q || 0.5);
 
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -84,8 +84,8 @@ srv.listen(0, '127.0.0.1', async () => {
   await chat(pg, '203.0.113.42'); await pg.waitForTimeout(400); await shot(pg, 'desktop-chat');
   await chat(pg, '198.51.100.77'); await pg.waitForTimeout(300); await shot(pg, 'desktop-chat-retrying');
   await pg.evaluate(() => openChat(state.peers.find((p) => p.ns).id)); await pg.waitForTimeout(300); await shot(pg, 'desktop-advertised-peer');
-  await pg.evaluate(() => toggleDrawer(true)); await pg.waitForTimeout(400); await shot(pg, 'desktop-status');
-  await pg.evaluate(() => { toggleDrawer(false); switchTab('peers'); openAdd(); }); await pg.waitForTimeout(300); await shot(pg, 'desktop-add-contact');
+  await pg.evaluate(() => switchTab('status')); await pg.waitForTimeout(400); await shot(pg, 'desktop-status');
+  await pg.evaluate(() => { switchTab('peers'); openAdd(); }); await pg.waitForTimeout(300); await shot(pg, 'desktop-add-contact');
   await pg.close();
   // 1.4: the feed, a room, and the share card with its QR code
   pg = await open(1440, 900);
