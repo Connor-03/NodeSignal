@@ -95,8 +95,7 @@ const ABUSE = {
     c.send({ t: 'hello', proto: 3, nick: 'after-the-flood', peerPort: 21700 });
     await until(async () => (await health(F)).contacts === 1, 4000);
     c.close();
-    await sleep(300);
-    const disk = JSON.parse(fs.readFileSync(stateFile, 'utf8')).contacts;
+    const disk = await until(() => { const x = JSON.parse(fs.readFileSync(stateFile, 'utf8')).contacts; return Object.keys(x).length && x; });
     assert.deepStrictEqual(Object.keys(disk), [src(82)]);
     assert.strictEqual(disk[src(82)].nick, 'after-the-flood');
   });

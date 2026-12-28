@@ -193,7 +193,7 @@ const tests = {
     await sent(u, '127.0.0.99', 9, 'write me down');
     const busy = setInterval(() => u.send({ type: 'chat.read', host: '127.0.0.99' }), 40);
     await until(() => disk(d).contacts['127.0.0.99'].msgs.length === 1, 3000);
-    clearInterval(busy); await sleep(400);
+    clearInterval(busy); await H.settled(path.join(d.dataDir, 'state.json'));
     // the folder cannot be written: said so, and tried again
     const tmp = path.join(d.dataDir, 'state.json.tmp'); fs.mkdirSync(tmp);
     await sent(u, '127.0.0.99', 9, 'and me');
@@ -373,7 +373,7 @@ const tests = {
     const r = await peer(d, '127.0.0.98', { id: R });
     r.send({ t: 'msg', id: 'hi', ts: Date.now(), text: 'hi' }); r.send({ t: 'mb-reg' });
     await until(() => r.got.some((m) => m.t === 'mb-reg-ok')); r.close();
-    const n = Object.keys(disk(d).contacts).length;
+    const n = (await H.health(d)).contacts;
     const put = async (from, count) => {
       const c = await peer(d, from, { hello: null });
       for (let i = 0; i < count; i++) c.send({ t: 'mb-put', to: R.fp, id: crypto.randomBytes(8).toString('hex'), blob: seal(newId(), R, { k: 'msg', text: 'x' }) });
@@ -384,7 +384,7 @@ const tests = {
     for (let i = 0; i < 4; i++) await put('127.0.0.91', 5);
     assert.match((await put('127.0.0.91', 1))[0].error, /too many from there/);
     assert.strictEqual((await put('127.0.0.92', 1))[0].t, 'mb-put-ok', 'somebody else still can');
-    assert.strictEqual(Object.keys(disk(d).contacts).length, n, 'a deposit made a contact');
+    assert.strictEqual((await H.health(d)).contacts, n, 'a deposit made a contact');
     u.close(); await H.stop(d);
   },
 

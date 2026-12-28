@@ -321,8 +321,7 @@ async function countEvents(u, pred, quietMs = 1500) {
       const s = await peer(Q, '127.0.0.59');
       s.send({ t: 'mb-reg' });
       assert.strictEqual((await s.next((m) => m.t === 'mb-reg-ok' || m.t === 'mb-reg-err')).t, 'mb-reg-err', 'a stranger took a mailbox slot');
-      await sleep(600);
-      const f = path.join(Q.dataDir, 'state.json'), m0 = fs.statSync(f).mtimeMs;
+      const f = path.join(Q.dataDir, 'state.json'), m0 = await H.settled(f);
       for (let i = 0; i < 3; i++) s.hello();
       await sleep(600);
       assert.strictEqual(fs.statSync(f).mtimeMs, m0, 'a hello that changed nothing rewrote state.json');

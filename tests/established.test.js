@@ -41,8 +41,7 @@ const { t } = S;
     assert.strictEqual(k.nick, 'hello-only');
     assert.strictEqual(k.established, false, 'established after a hello');
     assert.strictEqual(k.online, false, 'online after a hello');
-    await sleep(200);
-    assert(!contactsOnDisk(A.dataDir)['127.0.0.31'].established, 'established on disk');
+    assert(!(await until(() => contactsOnDisk(A.dataDir)['127.0.0.31'])).established, 'established on disk');
   });
 
   await t('a hello exchange both ways, with no message, establishes neither side', async () => {

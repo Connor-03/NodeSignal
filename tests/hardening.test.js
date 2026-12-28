@@ -7,6 +7,7 @@ const path = require('path'), fs = require('fs'), os = require('os'), net = requ
 const assert = require('assert');
 const { spawn } = require('child_process');
 const noise = require('../noise.js');
+const { until } = require('./harness.js');
 
 const ROOT = path.join(__dirname, '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-hard-'));
@@ -189,8 +190,8 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
         // lock out everybody after them.
         assert(await stranger('127.0.9.1'), 'the 257th is accepted');
         assert.strictEqual((await health()).contacts, 256);
-        await sleep(300);
-        assert(!stateFile(d).contacts['127.0.1.1'] && stateFile(d).contacts['127.0.9.1'], 'the oldest silent one went');
+        await until(() => stateFile(d).contacts['127.0.9.1'], 15000);
+        assert(!stateFile(d).contacts['127.0.1.1'], 'the oldest silent one went');
         {   // the operator's own contacts are never refused
           const u = await ui(); u.send({ type: 'contact.add', host: '198.51.100.9', port: 8788 });
           await u.next((m) => m.type === 'contact' && m.contact.host === '198.51.100.9'); u.close();
@@ -208,12 +209,12 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
           setTimeout(() => resolve(false), 15000);
         });
         assert(closed, 'the flooding connection was closed');
-        await sleep(400);
+        assert.strictEqual((await health()).status, 'ok');
+        await stop(c);                         // writes everything
         const st = stateFile(d);
         const c1 = st.contacts['127.0.1.1'];
         assert(c1 && c1.inbound, 'stored as an inbound-only contact');
         assert(c1.msgs.length <= 50, 'kept ' + c1.msgs.length);
-        assert.strictEqual((await health()).status, 'ok');
       } finally { await stop(c); }
     });
   }
@@ -296,10 +297,8 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
         const f = await u.next((m) => m.type === 'chat.status' && m.host === '127.0.0.1' && m.status !== 'sending', 10000);
         assert.strictEqual(f.status, 'failed', JSON.stringify(f));
         assert.match(f.error, /your own NodeSignal/);
-        await sleep(300);
-        const me = stateFile(d).contacts['127.0.0.1'];
+        const me = await until(() => { const x = stateFile(d).contacts['127.0.0.1']; return x && x.msgs[0].status === 'failed' && x; }, 15000);
         assert(!me.established && !me.peerFp, 'not established, nothing pinned');
-        assert.strictEqual(me.msgs[0].status, 'failed');
         u.close();
       } finally { await stop(c); }
     });

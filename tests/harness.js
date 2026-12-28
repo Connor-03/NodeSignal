@@ -240,6 +240,20 @@ async function sent(u, host, port, text) {
   return r.msg.id;
 }
 const status = (u, id, st, ms) => u.wait((m) => m.type === 'chat.status' && m.id === id && m.status === st, ms);
+/* The daemon saves when the disk allows: 100 ms after a change, or twenty times
+   as long as the last write took. So a test that reads a saved file waits for
+   what it expects (until), or stops the daemon first, which writes everything;
+   a fixed pause is too short on a slow disk (CI failed on one). settled():
+   nothing has been written for a while, before checking that nothing will be. */
+async function settled(file, quiet = 1000, ms = 15000) {
+  const end = Date.now() + ms; let last = null, since = Date.now();
+  while (Date.now() < end) {
+    let m = null; try { m = fs.statSync(file).mtimeMs; } catch { }
+    if (m !== last) { last = m; since = Date.now(); } else if (m !== null && Date.now() - since >= quiet) return m;
+    await sleep(50);
+  }
+  throw new Error(file + ' is still being written');
+}
 const contactsOnDisk = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).contacts;
 
 /* ---- the peer wire (:8788): length-prefixed frames, Noise XX v3 ---- */
@@ -289,6 +303,6 @@ function v3Server(host, port, handler, id = noise.loadIdentity(noise.newIdentity
 
 module.exports = {
   ROOT, sleep, until, suite, stop, get, health, up, pageToken,
-  wsFrame, wsParse, wsConnect, ui, contactOf, sent, status, contactsOnDisk,
+  wsFrame, wsParse, wsConnect, ui, contactOf, sent, status, contactsOnDisk, settled,
   frame, frames, v3Client, v3Server,
 };

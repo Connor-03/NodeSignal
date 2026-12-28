@@ -39,7 +39,7 @@ function health(c) {
 async function up(c) { for (let i = 0; i < 60; i++) { if (await health(c)) return c; await sleep(100); } throw new Error(c.log || 'daemon did not start'); }
 
 /* ---- the console's WebSocket API: the shared raw client, so this runs on every Node version ---- */
-const { ui } = require('./harness.js');
+const { ui, settled } = require('./harness.js');
 const contactOf = (st, host) => st.contacts.find((x) => x.host === host);
 // Send from a UI and return the new message id (from the daemon's echo).
 async function sent(u, host, port, text) {
@@ -184,9 +184,8 @@ function rawClient(host, port, id, onJson, localAddress) {
     await ua.wait((m) => m.type === 'error' && m.op === 'vault.set');
     ua.send({ type: 'vault.set', passphrase: 'correct horse battery' });
     await ua.wait((m) => m.type === 'vault' && m.ok, 15000);
-    await status(ub, await sent(ub, '127.0.0.1', 28788, 'SECRET-AFTER-VAULT'), 'delivered');
-    await sleep(400);
-    const disk = fs.readFileSync(path.join(A.dataDir, 'state.json'), 'utf8');
+    const id = await sent(ub, '127.0.0.1', 28788, 'SECRET-AFTER-VAULT'); await status(ub, id, 'delivered');
+    const disk = await until(() => { const x = fs.readFileSync(path.join(A.dataDir, 'state.json'), 'utf8'); return x.includes(id) && x; });
     assert(!disk.includes('SECRET-AFTER-VAULT'), 'new message in clear');
     assert(!disk.includes('hello over Noise XX'), 'old message not migrated');
     assert(disk.includes('"sealed"'));
@@ -212,6 +211,7 @@ function rawClient(host, port, id, onJson, localAddress) {
   });
 
   await t('malformed input never takes the daemon down; strangers leave no state', async () => {
+    await settled(path.join(A.dataDir, 'state.json'));
     const before = Object.keys(JSON.parse(fs.readFileSync(path.join(A.dataDir, 'state.json'), 'utf8')).contacts).length;
     const junk = [Buffer.from([0, 0, 0, 0]), Buffer.from([0xff, 0xff, 0xff, 0xff, 1]), frame(crypto_random(33)), frame(crypto_random(44)), Buffer.from('GET / HTTP/1.1\r\n\r\n')];
     for (const j of junk) { const s = net.connect({ host: '127.0.0.1', port: 28788, localAddress: '127.0.0.20' }); s.on('error', () => { }); s.write(j); await sleep(50); s.destroy(); }
