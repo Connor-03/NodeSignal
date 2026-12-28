@@ -60,8 +60,12 @@ const tests = {
     for (const p of ['/ws', `/s/${'A'.repeat(22)}/ws`]) await assert.rejects(H.wsConnect(W, { path: p, headers: { Cookie } }), /401/, p);
     await assert.rejects(H.wsConnect(W, { path: dir + 'ws' }), /401/, 'the path alone');
     (await H.wsConnect(W, { path: dir + 'ws', headers: { Cookie } })).close();
-    // signing out ends it
+    // another program on "localhost" can set a cookie of that name: it must not lock anyone out
+    for (const c of [Cookie + '; ns_session=x', 'ns_session=x; ' + Cookie]) assert.strictEqual((await getWith(W, dir, { Cookie: c })).status, 200, c);
+    // signing out ends it, also for a console that is still open
+    const open = await H.wsConnect(W, { path: dir + 'ws', headers: { Cookie } });
     assert.strictEqual((await post(W, dir, '', { Origin: origin, Cookie })).status, 302);
+    assert(await open.ended(), 'a console of that session stays connected after signing out');
     assert.strictEqual((await getWith(W, dir, as)).headers.location, '/login#out');
     await H.stop(d);
   },
@@ -311,7 +315,7 @@ const tests = {
     const id2 = await sent(u, '127.0.0.98', 9, 'this one'); await status(u, id2, 'held');
     assert.strictEqual(puts.length, 1); assert(!('from' in puts[0]) && puts[0].id !== id2, 'the relay can link the deposit to the message');
     await until(async () => (await now('gone')).status === 'failed', 12000);
-    assert.match((await now('gone')).error, /never collected/);
+    assert.match((await now('gone')).error, /nothing came back to say it was read/);
     u.close(); await H.stop(d); srv.close();
   },
 
@@ -383,6 +387,179 @@ const tests = {
     assert.strictEqual(Object.keys(disk(d).contacts).length, n, 'a deposit made a contact');
     u.close(); await H.stop(d);
   },
+
+  /* Root cause: a peer that called us was matched by its IP address, and its
+     key then filed under the onion in its user agent, which anybody can write
+     there. The first message to that onion went to the caller, and its real
+     owner was refused as a changed key. */
+  async onion() {
+    const X = 'x'.repeat(55) + 'a.onion', node = await rpcServer({ port: 23780, npeers: 0 }), got = [];
+    node.peers.push({ addr: '127.0.0.91:8333', subver: `/Satoshi:29.0.0(nodesignal@${X.slice(0, 56)})/`, pingtime: 0.01, inbound: true });
+    // Tor, leading that onion to its real owner
+    const owner = await H.v3Server('127.0.0.92', 23781, (m, reply) => { got.push(m); if (m.t === 'hello') reply(me({ nick: 'owner' })); if (m.t === 'msg') reply({ t: 'ack', id: m.id }); });
+    const tor = net.createServer((c) => { c.on('error', () => { }); c.once('data', () => { c.write(Buffer.from([5, 0])); c.once('data', () => {
+      const up = net.connect(23781, '127.0.0.92', () => { c.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])); c.pipe(up); up.pipe(c); });
+      up.on('error', () => c.destroy()); c.on('close', () => up.destroy()); }); }); });
+    await new Promise((r) => tor.listen(23782, '127.0.0.1', r));
+    const d = await start('onion', '127.0.0.89', ['--tor-proxy', '127.0.0.1:23782'], { rpc: 23780 }), u = await ui(d);
+    await until(async () => ((await u.state()).node.peers || []).length);
+    const eve = await peer(d, '127.0.0.91', { hello: { nick: 'eve', peerPort: 8788, probe: true } });
+    assert.strictEqual((await u.state()).node.peers[0].link || null, null, 'the caller was taken for the owner of the onion');
+    u.send({ type: 'contact.add', host: X, port: 8788 });
+    await status(u, await sent(u, X, 8788, 'for the owner'), 'delivered');
+    const c = contactOf(await u.state(), X);
+    assert.strictEqual(c.peerFp, owner.id.fp); assert(!c.pendingFp);
+    assert.deepStrictEqual(got.filter((m) => m.t === 'msg').map((m) => m.text), ['for the owner']);
+    assert(!eve.got.some((m) => m.t === 'msg'));
+    u.close(); await H.stop(d); tor.close(); await owner.shut(); node.close();
+  },
+
+  /* Root cause: (1) the record a stranger's call had made was found before the
+     contact the operator then added, so that contact could not use the relay
+     and got no waiting message; (2) a contact filed without a key took
+     whatever key called from its address, even one known to be somebody
+     else's, and the message waiting for it went there. */
+  async whose() {
+    const d = await start('whose', '127.0.0.89', ['--mailbox']), u = await ui(d);
+    const F = newId(), A = newId(), fo = 'f'.repeat(56) + '.onion', ao = 'a'.repeat(56) + '.onion';
+    let f = await peer(d, '127.0.0.91', { id: F }); f.send({ t: 'msg', id: 'a', ts: Date.now(), text: 'may I use your relay?' });
+    await until(() => f.got.some((m) => m.t === 'ack')); f.close(); await sleep(100);
+    u.send({ type: 'contact.add', link: `nodesignal:${fo}?port=8788&fp=${F.fp}&nick=friend` });
+    await sent(u, fo, 8788, 'yes, welcome');
+    f = await peer(d, '127.0.0.91', { id: F }); f.send({ t: 'mb-reg' });
+    await until(() => f.got.some((m) => m.t === 'msg' && m.text === 'yes, welcome') && f.got.some((m) => m.t === 'mb-reg-ok'));
+    let st = await u.state();
+    assert.deepStrictEqual(st.contacts.filter((c) => c.peerFp === F.fp).map((c) => [c.host, c.stranger, c.msgs.length]), [[fo, false, 2]], 'one person, one conversation');
+    f.close();
+    // Alice is known by her key. Bob is not yet, and his address is one she calls from.
+    u.send({ type: 'contact.add', link: `nodesignal:${ao}?port=8788&fp=${A.fp}&nick=alice` });
+    u.send({ type: 'contact.add', host: '127.0.0.92', port: 9, nick: 'bob' });
+    await sent(u, '127.0.0.92', 9, 'for Bob only');
+    const a = await peer(d, '127.0.0.92', { id: A }); await sleep(500);
+    st = await u.state();
+    assert(!a.got.some((m) => m.t === 'msg'), 'Alice got what was meant for Bob');
+    assert.strictEqual(contactOf(st, '127.0.0.92').peerFp || null, null); assert(Date.now() - contactOf(st, ao).lastSeen < 5000, 'and her call was not taken as hers');
+    a.close();
+    // a link that leads only to a relay names no port
+    const B = newId(), R = newId();
+    u.send({ type: 'contact.add', host: '127.0.0.94', port: 9333, fp: B.fp, nick: 'carl' });
+    u.send({ type: 'contact.add', link: `nodesignal:mbox:${B.fp}?fp=${B.fp}&nick=carl&pk=${B.pubRaw.toString('base64url')}&rh=127.0.0.95&rp=9&rf=${R.fp}&rv=2` });
+    await until(async () => contactOf(await u.state(), '127.0.0.94').hasMailbox);
+    assert.strictEqual(contactOf(await u.state(), '127.0.0.94').port, 9333);
+    u.close(); await H.stop(d);
+  },
+
+  /* Root cause: "no proxy known" was treated as "no proxy". Before Tor or the
+     node had answered after a start, and beside an I2P-only node, public
+     addresses were called directly. */
+  async direct() {
+    const P = newId(), R = newId(), hook = path.join(S.TMP, 'direct-hook.js'), logs = {};
+    fs.writeFileSync(hook, `const net = require('net'), fs = require('fs'), real = net.connect;
+net.connect = function (o, ...a) { if (o && o.host && !/^127\\./.test(o.host)) { fs.appendFileSync(process.env.NS_DIRECT, o.host + ' '); o = { host: '127.0.0.1', port: 9 }; } return real.call(this, o, ...a); };`);
+    const run = async (name, extra, rest = {}) => {
+      process.env.NS_DIRECT = logs[name] = path.join(S.TMP, name + '-direct.log'); fs.writeFileSync(logs[name], '');
+      try { return await start(name, '127.0.0.89', extra, Object.assign({ nodeArgs: ['--require', hook] }, rest)); } finally { delete process.env.NS_DIRECT; }
+    };
+    const called = (name) => fs.readFileSync(logs[name], 'utf8');
+    const waiting = () => [{ id: 'm1', from: 'me', ts: Date.now(), text: 'hi', status: 'pending' }];
+    // (1) we have an onion, Tor is not up yet, and a letter named an address and a relay
+    seed('d1', { onionKey: 'ED25519-V3:' + 'A'.repeat(86) + '==', contacts: { ['mbox:' + P.fp]: { port: 8788, addr: '203.0.113.50', peerFp: P.fp, peerPub: P.pubRaw.toString('base64'),
+      established: true, lastSeen: 1, unread: 0, mailboxes: [{ host: '203.0.113.51', port: 8788, fp: R.fp, v: 2 }], msgs: waiting() } } });
+    const a = await run('d1', ['--onion', 'auto', '--tor-control', '127.0.0.1:9', '--tor-proxy', '127.0.0.1:9']);
+    // (2) the node has never answered: we cannot know
+    seed('d2', { contacts: { '203.0.113.60': { port: 8788, peerFp: P.fp, established: true, lastSeen: 1, unread: 0, msgs: waiting() } } });
+    const b = await run('d2', [], { rpc: 23783 }), ub = await ui(b);
+    // (3) a node on I2P only
+    const node = await rpcServer({ port: 23784, npeers: 0 });
+    node.net = { networks: [{ name: 'ipv4', reachable: false, proxy: '' }, { name: 'ipv6', reachable: false, proxy: '' }, { name: 'onion', reachable: false, proxy: '' }, { name: 'i2p', reachable: true, proxy: '127.0.0.1:7656' }] };
+    const c = await run('d3', ['--tor-proxy', '127.0.0.1:9'], { rpc: 23784 }), uc = await ui(c);
+    uc.send({ type: 'chat.send', host: '203.0.113.70', port: 8788, text: 'x' }); uc.send({ type: 'contact.add', host: 'abcdefgh.b32.i2p', port: 8788 });
+    await sleep(3500);
+    assert.deepStrictEqual([called('d1'), called('d2'), called('d3')], ['', '', ''], 'called directly');
+    const m = contactOf(await ub.state(), '203.0.113.60').msgs[0];
+    assert.strictEqual(m.status, 'pending'); assert.match(m.error, /waiting for your Bitcoin node to answer once/);
+    // once it does, and says it has no proxy, the message goes out
+    const late = await rpcServer({ port: 23783, npeers: 0 });
+    ub.send({ type: 'peers.refresh' });
+    await until(() => called('d2').includes('203.0.113.60'));
+    ub.close(); uc.close(); for (const x of [a, b, c]) await H.stop(x); node.close(); late.close();
+  },
+
+  /* Root cause: a reply cut off halfway ends with neither "end" nor an error
+     on the request, so that poll never finished, and none was started while
+     one was running: the map stood still until a restart. */
+  async cutoff() {
+    let cut = false, calls = 0;
+    const node = http.createServer((q, res) => { let b = ''; q.on('data', (c) => (b += c)); q.on('end', () => {
+      calls++; const m = JSON.parse(b).method;
+      if (cut && m === 'getpeerinfo') { res.writeHead(200, { 'Content-Length': 100000 }); res.write('{"result":['); setTimeout(() => res.socket.destroy(), 100); return; }
+      res.end(JSON.stringify({ result: { getnetworkinfo: { subversion: '/Satoshi:29.0.0/', connections: 1 }, getblockchaininfo: { blocks: 1, chain: 'main' }, getpeerinfo: [] }[m] })); }); });
+    await new Promise((r) => node.listen(23785, '127.0.0.1', r));
+    const d = await start('cutoff', '127.0.0.89', [], { rpc: 23785 }), u = await ui(d);
+    await until(async () => (await H.health(d)).rpcConnected);
+    cut = true; u.send({ type: 'peers.refresh' });
+    await until(async () => !(await H.health(d)).rpcConnected, 3000);
+    cut = false; const n = calls; u.send({ type: 'peers.refresh' });
+    await until(async () => calls > n && (await H.health(d)).rpcConnected, 3000);
+    u.close(); await H.stop(d); node.close();
+  },
+
+  /* Root cause: everything waiting for a contact was written at once. Over
+     1 MB on a line slower than that, we hung up on a peer that was reading,
+     on every retry, and nothing was ever marked delivered. */
+  async backlog() {
+    const hook = path.join(S.TMP, 'slow-hook.js');        // this daemon's line to the peer carries 1 MB a second
+    fs.writeFileSync(hook, `const P = require('net').Socket.prototype, w = P._write, v = P._writev, size = (x) => (x.chunk || x).length;
+P._write = function (d, e, cb) { this.remotePort === 23786 ? setTimeout(() => w.call(this, d, e, cb), size(d) / 1000) : w.call(this, d, e, cb); };
+P._writev = function (l, cb) { this.remotePort === 23786 ? setTimeout(() => v.call(this, l, cb), l.reduce((n, x) => n + size(x), 0) / 1000) : v.call(this, l, cb); };`);
+    const Pe = newId(), now = Date.now(); let calls = 0;
+    const srv = await H.v3Server('127.0.0.91', 23786, (m, reply) => { if (m.t === 'hello') { calls++; reply(me()); } if (m.t === 'msg') reply({ t: 'ack', id: m.id }); }, Pe);
+    seed('backlog', { contacts: { '127.0.0.91': { port: 23786, peerFp: Pe.fp, established: true, lastSeen: 1, unread: 0,
+      msgs: Array.from({ length: 180 }, (_, i) => ({ id: 'm' + i, from: 'me', ts: now - 1000 + i, text: i + ' ' + '\u4e2d'.repeat(3990), status: 'pending' })) } } });
+    const d = await start('backlog', '127.0.0.89', [], { nodeArgs: ['--require', hook] });
+    await until(() => disk(d).contacts['127.0.0.91'].msgs.every((m) => m.status === 'delivered'), 25000, 500);
+    assert.strictEqual(calls, 1, 'over one connection');
+    await H.stop(d); await srv.shut();
+  },
+
+  /* Root cause: String() on a "type" that is an object with its own toString
+     threw again inside the handler that reports errors, and one frame from
+     any program on this machine stopped the daemon. */
+  async frame() {
+    const d = await start('frame', '127.0.0.89'), w = await H.wsConnect(d.web);
+    for (const x of ['{"type":{"toString":1}}', '{"type":["hello"]}', '{}', 'null', '[]']) w.sendText(x);
+    w.sendText('{"type":"ping"}');
+    await w.next((f) => f.opcode === 1 && /pong/.test(f.payload.toString()));
+    assert.strictEqual(d.exitCode, null); w.close(); await H.stop(d);
+  },
+
+  /* Root cause: the hello of an auto-link call was taken for the contact filed
+     at that address. A second daemon behind the same router raised a
+     "changed key" alarm there just by saying hello. */
+  async greeting() {
+    const d = await start('greeting', '127.0.0.89'), u = await ui(d), K = newId();
+    u.send({ type: 'contact.add', host: '127.0.0.91', port: 9, fp: K.fp });
+    const other = await peer(d, '127.0.0.91', { hello: { nick: 'other', probe: true } }); await sleep(200);
+    assert(!contactOf(await u.state(), '127.0.0.91').pendingFp, 'an alarm for a call that claims nothing');
+    other.send({ t: 'msg', id: 'x', ts: Date.now(), text: 'it is me, on a new machine' });
+    await until(() => other.closed);
+    assert.strictEqual(contactOf(await u.state(), '127.0.0.91').pendingFp.got, other.id.fp, 'speaking as that contact is another matter');
+    u.close(); await H.stop(d);
+  },
+
+  /* Root cause: a message sealed at a relay stayed "held" there after the
+     operator accepted a new key, which cannot open it. */
+  async newkey() {
+    const old = newId(), N = newId(), got = [];
+    const srv = await H.v3Server('127.0.0.91', 23787, (m, reply) => { got.push(m); if (m.t === 'hello') reply(me()); if (m.t === 'msg') reply({ t: 'ack', id: m.id }); }, N);
+    seed('newkey', { contacts: { '127.0.0.91': { port: 23787, peerFp: old.fp, established: true, lastSeen: 1, unread: 0, pendingFp: { got: N.fp, at: Date.now() },
+      msgs: [{ id: 'm1', from: 'me', ts: Date.now() - 1000, text: 'sealed to the old key', status: 'held', heldAt: 'relay', heldSince: Date.now(), directGaveUp: true }] } } });
+    const d = await start('newkey', '127.0.0.89'), u = await ui(d);
+    u.send({ type: 'contact.acceptKey', host: '127.0.0.91', fp: N.fp });
+    await until(async () => contactOf(await u.state(), '127.0.0.91').msgs[0].status === 'delivered');
+    assert(got.some((m) => m.t === 'msg' && m.text === 'sealed to the old key'));
+    u.close(); await H.stop(d); await srv.shut();
+  },
 };
 const TITLES = {
   login: 'a browser can sign in, and the session cookie alone opens nothing',
@@ -402,6 +579,14 @@ const TITLES = {
   late: 'a post that arrives late is still passed on',
   member: 'a new address, and a week gone by, reach the rooms we are in',
   deposits: 'a relay takes a few letters from a stranger and files nobody',
+  onion: 'an onion in a user agent proves nothing: only who answers there is pinned',
+  whose: 'a key we know is that contact, whoever else is filed at the address it calls from',
+  direct: 'until Tor or the node has answered, no public address is called directly',
+  cutoff: 'an RPC reply cut off halfway does not stop the polling',
+  backlog: 'two megabytes of waiting messages arrive over a slow line, in one connection',
+  frame: 'a console frame with a strange "type" does not stop the daemon',
+  greeting: 'an auto-link call from a contact\'s address raises no alarm',
+  newkey: 'accepting a new key sends again what was sealed to the old one',
 };
 (async () => {
   const names = Object.keys(tests).filter((k) => !only || only.split(',').includes(k));
