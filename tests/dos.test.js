@@ -39,7 +39,7 @@ const ABUSE = {
   'zero length frame': (s) => s.write(Buffer.from([0, 0, 0, 0])),
   'msg1, then silence': (s) => s.write(frame(noise.v3.initStart(noise.loadIdentity(noise.newIdentity())).msg1)),
   'msg1, then a forged msg3': (s) => { s.write(frame(noise.v3.initStart(noise.loadIdentity(noise.newIdentity())).msg1)); setTimeout(() => s.write(frame(random(48))), 50); },
-  'legacy msg1, then silence': (s) => s.write(frame(noise.legacy.initStart(noise.loadIdentity(noise.newIdentity())).msg1)),
+  'a v1.2 msg1 (44 bytes), then silence': (s) => s.write(frame(noise.loadIdentity(noise.newIdentity()).pubDer)),
   'an HTTP request': (s) => s.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'),
   'one byte at a time': (s) => { let n = 0; const iv = setInterval(() => { if (s.destroyed || n++ > 20) return clearInterval(iv); s.write(Buffer.from([0])); }, 20); },
 };

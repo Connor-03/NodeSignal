@@ -116,7 +116,7 @@ for (const api of [dns, dns.promises]) for (const k of ['lookup', 'resolve', 're
     assert(proxy.greetings.every((g) => g.ver === 5 && g.methods.includes(0)), 'offers no-auth');
     assert(proxy.requests.every((x) => x.atyp === 3), 'never an IP address type');
     const k = contactOf(await ua.state(), ONION);
-    assert(k.peerFp && k.established && k.proto === 3);
+    assert(k.peerFp && k.established);
   });
 
   await t('their reply rides back over the circuit we opened', async () => {

@@ -10,7 +10,9 @@
 //
 //   discovery : getpeerinfo / getnetworkinfo / getblockchaininfo over RPC, so
 //               the map shows the peers your node actually has. Peers whose
-//               user agent carries the `nodesignal` comment are marked.
+//               user agent carries the `nodesignal` comment are called on
+//               their peer port (setting "autolink"), so the map shows which
+//               of them really answer. No message is sent by that.
 //   identify  : dials a peer's :8333 and reads its version message: user agent
 //               (=> implementation, version, declared BIPs), height, service
 //               bits, capability messages. Read-only.
@@ -18,7 +20,8 @@
 //               daemon-to-daemon on :8788 inside a Noise_XX_25519_ChaChaPoly_
 //               SHA256 session (noise.js). Either side's connection can carry
 //               messages both ways, so only one operator needs to be reachable.
-//               Undelivered messages are retried with backoff.
+//               Undelivered messages are retried with backoff, or left
+//               sealed at the recipient's relay (mailbox.js).
 //   storage   : with a passphrase set, message text is sealed at rest
 //               (store.js); the daemon still receives while locked.
 //
@@ -136,8 +139,8 @@ const CFG = {
   updateCheck: !(flag('no-update-check') || FILE_CFG['update-check'] === false),
   updateRepo: arg('update-repo', 'Connor-03/NodeSignal'),
 };
-const PROTO = 3;   // 3 = standard Noise XX; still answers v2 peers for one release
-const UA = '/NodeSignal:1.4/';
+const PROTO = 3;   // standard Noise XX. The v1.2 handshake (2) was dropped in 1.5
+const UA = '/NodeSignal:1.5/';
 const log = (m) => console.log(new Date().toISOString().slice(11, 19) + '  ' + m);
 // Strip control characters and cap length: used on every peer-supplied string.
 function cleanStr(v, max) {
@@ -185,34 +188,67 @@ try { fs.chmodSync(STATE_FILE, 0o600); } catch { }
 // v1.3 retired the shared-PIN scheme: drop stored PINs.
 for (const c of Object.values(state.contacts)) { delete c.pin; if (!Array.isArray(c.msgs)) c.msgs = []; }
 
-let saveTimer = null, dirty = false;
-function saveNow() {
-  dirty = false;
-  try {
-    const tmp = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-    fs.renameSync(tmp, STATE_FILE);          // atomic: a crash can't truncate state
-  } catch (e) { log('!! could not save state: ' + e.message); }
+/* state.json holds the whole history and is rewritten as a whole, on the disk
+   the node uses. So a change is written 100 ms later or, once the file is
+   large enough to take a while, after twenty times as long as the last write
+   took (30 s at most): a peer that keeps changing something cannot keep the
+   disk busy. It is a throttle and not a debounce, which a steady trickle of
+   changes would postpone forever. A write that fails is tried again. The data
+   is flushed to the disk before it replaces the old file, off the main thread
+   except in saveNow(), so a power cut leaves the old file or the new one. */
+let saveTimer = null, dirty = false, saveCost = 0, saveGen = 0, saveRunning = false, saveFailed = null, booted = false;
+function save() { dirty = true; if (!saveTimer) saveTimer = setTimeout(saveSoon, Math.max(100, Math.min(30000, saveCost * 20))); }
+function saveDone(err, t0) {
+  saveRunning = false;
+  saveCost = Date.now() - t0; saveTimer = null;
+  const was = saveFailed;
+  saveFailed = err ? err.message : null;
+  if (err) { dirty = true; saveTimer = setTimeout(saveSoon, 10000 * CFG.retryScale); if (!was) log('!! could not save state: ' + err.message); }
+  else if (was) log('state saved again');
+  if (was !== saveFailed && booted) broadcastState();
+  if (!err && dirty) save();
 }
-function save() { dirty = true; clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 100); }
+function saveSoon() {
+  const gen = ++saveGen, t0 = Date.now(), tmp = STATE_FILE + '.tmp';
+  let fd; dirty = false; saveRunning = true;
+  try { fd = fs.openSync(tmp, 'w', 0o600); fs.writeFileSync(fd, JSON.stringify(state)); }
+  catch (e) { if (fd !== undefined) try { fs.closeSync(fd); } catch { } return saveDone(e, t0); }
+  fs.fsync(fd, (err) => {
+    try { fs.closeSync(fd); } catch { }
+    if (gen !== saveGen) return;             // saveNow() wrote something newer meanwhile
+    try { if (err) throw err; fs.renameSync(tmp, STATE_FILE); } catch (e) { return saveDone(e, t0); }
+    saveDone(null, t0);
+  });
+}
+function saveNow() {
+  saveGen++; clearTimeout(saveTimer); saveTimer = null; dirty = false;
+  const t0 = Date.now(), tmp = STATE_FILE + '.now.tmp';
+  try {
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(state)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) { return saveDone(e, t0); }
+  saveDone(null, t0);
+}
+let myIdentity = null;
 let shuttingDown = false;
 let portmapCtl = null;              // set by startPortMapping() when --port-mapping is on
 async function shutdown() {
   if (shuttingDown) return; shuttingDown = true;
-  if (dirty) saveNow();
+  if (dirty || saveRunning) saveNow();
   try { SOCIAL_FILE.flush(() => feedStore.toJSON()); if (mbStore) MAILBOX_FILE.flush(() => mbStore.toJSON()); } catch { }
   if (portmapCtl) await Promise.race([portmapCtl.stop().catch(() => { }), new Promise((r) => setTimeout(r, 3000))]);
   process.exit(0);
 }
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, shutdown);
-process.on('exit', () => { if (dirty) saveNow(); });
+process.on('exit', () => { if (dirty || saveRunning) saveNow(); });
 
 // Static Noise identity: generated once, persisted, this daemon's cryptographic
 // identity. Fingerprint is what a peer pins on first contact (TOFU). It stays
 // readable to the daemon's user (the daemon needs it unattended); state.json
 // is written 0600.
 if (!state.identity) { state.identity = noise.newIdentity(); saveNow(); }
-const myIdentity = noise.loadIdentity(state.identity);
+myIdentity = noise.loadIdentity(state.identity);
 // A contact that "replied" with our own key was this daemon talking to
 // itself (see SELF_ERROR): it never established anything.
 for (const c of Object.values(state.contacts || {})) {
@@ -249,7 +285,20 @@ function jsonFile(name, everyMs) {
   let timer = null, pending = null;
   const writeNow = (obj) => { fs.writeFileSync(file + '.tmp', JSON.stringify(obj()), { mode: 0o600 }); fs.renameSync(file + '.tmp', file); };
   return {
-    read() { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } },
+    // A damaged file is put aside, never overwritten: it may be the only
+    // copy of someone's rooms and posts.
+    read() {
+      let txt;
+      try { txt = fs.readFileSync(file, 'utf8'); }
+      catch (e) { if (e.code !== 'ENOENT') log(`!! could not read ${name}: ${e.message}`); return null; }
+      try { return JSON.parse(txt); }
+      catch (e) {
+        const kept = `${name}.damaged-${Date.now()}`;
+        try { fs.renameSync(file, path.join(CFG.dataDir, kept)); } catch { }
+        log(`!! ${name} is damaged (${e.message}); kept as ${kept}, starting without it`);
+        return null;
+      }
+    },
     write(obj) {
       pending = obj;
       if (timer) return;
@@ -297,11 +346,23 @@ function textOf(m) {
   }
   return null;
 }
+// What the console may show: while the history is locked, not even the text of
+// messages still waiting to go out, which this process keeps to retry them.
+const uiText = (m) => (m.sealed && vaultOn() && !unlocked() ? null : textOf(m));
 function lockKind(m) {
-  if (textOf(m) != null) return null;
+  if (uiText(m) != null) return null;
   if (m.sealed) return 'vault';
   if (m.enc) return 'legacy';            // v1 PIN-encrypted, unreadable since the PIN path was retired
   return null;
+}
+// One passphrase operation at a time. Two "set" at once would each make a
+// key, and the second would replace the one the messages were just sealed
+// to; many guesses at once would all be checked before the first one failed.
+let vaultBusy = false;
+async function vaultOp(fn) {
+  if (vaultBusy) throw new Error('still working on the last passphrase request');
+  vaultBusy = true;
+  try { return await fn(); } finally { vaultBusy = false; }
 }
 async function vaultSet(passphrase) {
   if (vaultOn()) throw new Error('a passphrase is already set');
@@ -330,7 +391,7 @@ async function vaultUnlock(passphrase) {
   if (!vaultOn()) throw new Error('no passphrase is set');
   vault.key = await checkPassphrase(passphrase); vault.cache.clear(); log('history unlocked');
 }
-function vaultLock() { vault.key = null; vault.cache.clear(); log('history locked'); }
+function vaultLock() { vault.lockedAt = Date.now(); vault.key = null; vault.cache.clear(); log('history locked'); }
 async function vaultChange(oldPass, newPass) {
   if (!vaultOn()) throw new Error('no passphrase is set');
   const key = await checkPassphrase(oldPass);
@@ -363,13 +424,14 @@ function declaredFromUA(ua) {
   return [...new Set(out)];
 }
 // `uacomment=nodesignal` in bitcoin.conf puts "(nodesignal)" in a node's user
-// agent. Optional ":port" if the operator's daemon listens elsewhere.
-// "nodesignal", "nodesignal:<port>" or (1.4) "nodesignal:<56-char onion id>"
-// in a user agent comment: this operator runs NodeSignal, and where.
+// agent: this operator runs NodeSignal. "nodesignal@<onion id>" and
+// "nodesignal@<port>" (or "@<onion id>-<port>") say where, when it is not port
+// 8788 at the node's own address. bitcoind refuses to start on a ":" there,
+// which 1.4 wrote; a node that is not bitcoind may still send it.
 function nodesignalFromUA(ua) {
-  const m = /\bnodesignal(?::([a-z2-7]{56})|[:=](\d{1,5}))?(?![A-Za-z0-9])/i.exec(ua || '');
+  const m = /\bnodesignal(?:[@:=](?:([a-z2-7]{56})(?:-(\d{1,5}))?|(\d{1,5})))?(?![A-Za-z0-9])/i.exec(ua || '');
   if (!m) return null;
-  const port = Number(m[2]) || 8788;
+  const port = Number(m[2] || m[3]) || 8788;
   return { port: port >= 1 && port <= 65535 ? port : 8788, onion: m[1] ? m[1].toLowerCase() + '.onion' : null };
 }
 
@@ -481,6 +543,27 @@ function rpcCall(method, params = []) {
     req.end(body);
   });
 }
+// The peers for the console: what the node said, plus what our own call to
+// their NodeSignal port found (see "peers found through Bitcoin").
+const uiPeers = () => rpc.peers.map((p) => { const f = foundFor(p); return f ? Object.assign({}, p, { link: uiFound(f) }) : p; });
+function broadcastNode() { if (rpc.ok) broadcastUi({ type: 'node', self: rpc.self, peers: uiPeers() }); }
+/* A node that reaches IPv4 or IPv6 through a proxy (-proxy, -onlynet=onion)
+   does so to hide its address. Calling one of its clearnet peers directly
+   would hand that peer the address the node hides, so those calls go through
+   the same proxy: messages, :8333 identification and update checks. The last
+   answer is kept in state.json, so a restart does not leak before the first
+   RPC reply. Private addresses stay direct (no proxy reaches them). */
+function noteNodeProxy(networks) {
+  const net = (name) => (Array.isArray(networks) ? networks : []).find((x) => x && x.name === name) || {};
+  const v4 = net('ipv4'), v6 = net('ipv6');
+  let now = v4.proxy || v6.proxy || (v4.reachable === false && v6.reachable === false && net('onion').proxy) || null;
+  // something we cannot parse still means "hidden": fall back to Tor's usual port
+  if (now && !/^(unix:\/[^\0]{1,200}|[A-Za-z0-9.:[\]-]{3,255})$/.test(now)) now = '127.0.0.1:9050';
+  if ((state.nodeProxy || null) === now) return;
+  if (now) { state.nodeProxy = now; log(`your node reaches the internet through a proxy (${now}): NodeSignal uses it too`); }
+  else { delete state.nodeProxy; log('your node no longer uses a proxy: NodeSignal calls clearnet peers directly'); }
+  save();
+}
 // bitcoind holds its main lock while it connects a block; on a slow disk
 // (a USB drive, a Raspberry Pi SD card) getpeerinfo can wait that long.
 const RPC_TIMEOUT_MS = 30000;
@@ -499,7 +582,8 @@ async function pollRpcOnce() {
     rpc.self = { ua: ni.subversion, impl: implFromUA(ni.subversion), version: verFromUA(ni.subversion),
       declared: declaredFromUA(ni.subversion), height: ch.blocks, network: ch.chain, connections: ni.connections,
       pruned: !!ch.pruned, pruneHeight: ch.pruneheight ?? null, advertising: !!nodesignalFromUA(ni.subversion),
-      // the node's own onion address(es), for the "same onion" check
+      // the node's own onion address(es), for the "same onion" check; this
+      // machine's console only, never sent to a peer (helloNode)
       onions: Array.isArray(ni.localaddresses) ? ni.localaddresses.map((a) => a && a.address).filter(validOnion).slice(0, 4) : [] };
     rpc.peers = pr.map(p => ({
       addr: p.addr, ua: p.subver, impl: implFromUA(p.subver || ''), version: verFromUA(p.subver || ''),
@@ -511,9 +595,10 @@ async function pollRpcOnce() {
       net: typeof p.network === 'string' ? cleanStr(p.network, 24) : null,
       // runs NodeSignal, by its own user agent comment (self-declared, public)
       nodesignal: nodesignalFromUA(p.subver) }));
+    noteNodeProxy(ni.networks);
     rpc._loggedFail = false;
     if (wasDown) log(`node RPC ok via ${rpcDiag.source || 'credentials'}: ${rpc.self.ua} · height ${rpc.self.height} · ${rpc.peers.length} peers`);
-    broadcastUi({ type: 'node', self: rpc.self, peers: rpc.peers });
+    broadcastNode();
   } catch (e) {
     const was = rpc.ok;
     rpc.ok = false; rpc.error = e.message;
@@ -589,7 +674,7 @@ function identifyP2P(host, port) {
       info.supports = [...supports];
       resolve(info);
     };
-    const hard = setTimeout(() => finish(new Error('timeout: nothing answered on ' + host + ':' + port)), 9000);
+    const hard = setTimeout(() => finish(new Error('timeout: nothing answered on ' + host + ':' + port)), dialTimeout(host));
     function onConnected(s) {
       attachReader(s);
       s.write(p2pFrame(net_.magic, 'version', Buffer.concat([
@@ -644,8 +729,9 @@ function identifyP2P(host, port) {
 // dialled the onion ourselves and the pinned key answered.
 async function identifyContact(host, port) {
   if (isPlaceholder(host)) throw new Error('it reached you through Tor or a mailbox: there is no address of its own to identify');
+  const c = contact(host, false);
   const info = await identifyP2P(host, port);
-  const c = contact(host, true);
+  if (!c || c.gone) return info;             // nobody we keep, or removed meanwhile: do not bring it back
   c.peerInfo = info; c.lastSeen = c.lastSeen || 0; delete c._idRetry; save();
   broadcastUi({ type: 'contact', contact: uiContact(c) });
   log(`identified ${host}: ${info.ua} · height ${info.height}`);
@@ -657,13 +743,13 @@ async function identifyContact(host, port) {
 // on :8333 (a laptop running only NodeSignal), and endlessly retrying would
 // just spam the log. The "identify" button re-runs it on demand.
 const MAX_ID_TRIES = 6;
-const idTimers = new Map();
+const idTimers = new Map(), idGivenUp = new Set();
 function scheduleIdentify(host, delay) {
   host = normIp(host);
   if (idTimers.has(host)) return;
   const c = state.contacts[host];
   if (!c || !identifiable(c) || (c.peerInfo && c.peerInfo.source !== 'claimed')) return;
-  if ((c._idRetry || 0) >= MAX_ID_TRIES) return;
+  if ((c._idRetry || 0) >= MAX_ID_TRIES || idGivenUp.has(host)) return;
   const wait = delay ?? Math.min(60000, 5000 * Math.pow(2, c._idRetry || 0));
   idTimers.set(host, setTimeout(async () => {
     idTimers.delete(host);
@@ -672,9 +758,10 @@ function scheduleIdentify(host, delay) {
     try { await identifyContact(host, 8333); }
     catch {
       cc._idRetry = (cc._idRetry || 0) + 1;
-      if (cc._idRetry >= MAX_ID_TRIES)
+      if (cc._idRetry >= MAX_ID_TRIES) {
+        idGivenUp.add(host);                 // until a restart, or the button
         log(`identify ${host}: giving up after ${MAX_ID_TRIES} tries (no Bitcoin node there?); messaging still works`);
-      else scheduleIdentify(host);
+      } else scheduleIdentify(host);
     }
   }, wait));
 }
@@ -689,28 +776,43 @@ function scheduleIdentify(host, delay) {
    Rules:
      · any host ending in .onion always goes through the proxy
      · --tor-all routes every outbound connection through it
+     · public addresses go through the node's own proxy when it has one
+       (noteNodeProxy)
      · everything else dials directly                                      */
 const TOR_PROXY = arg('tor-proxy', '');
 const TOR_ALL = boolOpt('tor-all');
-function proxyParts() {
-  const raw = TOR_PROXY || '127.0.0.1:9050';
+function proxyParts(host) {
+  const raw = TOR_PROXY || (!isOnion(host) && !TOR_ALL && state.nodeProxy) || '127.0.0.1:9050';
+  if (raw.startsWith('unix:')) return { path: raw.slice(5) };
   const i = raw.lastIndexOf(':');
   return i > 0
-    ? { host: raw.slice(0, i), port: Number(raw.slice(i + 1)) || 9050 }
+    ? { host: raw.slice(0, i).replace(/^\[|\]$/g, ''), port: Number(raw.slice(i + 1)) || 9050 }
     : { host: raw, port: 9050 };
 }
-const isOnion = (h) => /\.onion$/i.test(String(h || ''));
-const useProxy = (h) => isOnion(h) || (TOR_ALL && (TOR_PROXY || true));
+const isOnion = (h) => /\.onion\.?$/i.test(String(h || ''));      // "x.onion." is one too: never a DNS question
+// loopback, private, link-local and tailnet ranges: no proxy leads there
+function isPrivateHost(h) {
+  h = String(h || '').toLowerCase().split('%')[0].replace(/^::ffff:(?=\d)/, '');
+  const o = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(h);
+  if (o) { const a = +o[1], b = +o[2]; return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127); }
+  return h === 'localhost' || h === '::1' || (h.includes(':') && /^f(?:[cd]|e[89ab])/.test(h));
+}
+// claimed: an address somebody else named (a relay, a room member), so calling
+// it tells a host of their choosing where we are. Through Tor when Tor runs
+// here (it made our onion).
+const useProxy = (h, claimed) => isOnion(h) || TOR_ALL || ((!!state.nodeProxy || (!!claimed && !!myOnion)) && !isPrivateHost(h));
+// a circuit through Tor can take half a minute to build
+const dialTimeout = (h, claimed) => (useProxy(h, claimed) ? 45000 : 9000);
 
 // SOCKS5 CONNECT (RFC 1928), no authentication.
 function socks5Connect(target, targetPort, onReady, onError) {
-  const px = proxyParts();
-  const sock = net.connect({ host: px.host, port: px.port });
+  const px = proxyParts(target);
+  const at = px.path || `${px.host}:${px.port}`, sock = net.connect(px);
   let stage = 0;
   const fail = (msg) => { sock.destroy(); onError(new Error(msg)); };
   sock.on('error', (e) => onError(new Error(
     e.code === 'ECONNREFUSED'
-      ? `no SOCKS proxy at ${px.host}:${px.port}: is Tor running? (set --tor-proxy if it listens elsewhere)`
+      ? `no SOCKS proxy at ${at}: is Tor running? (set --tor-proxy if it listens elsewhere)`
       : (e.code || e.message))));
   sock.on('connect', () => sock.write(Buffer.from([0x05, 0x01, 0x00])));  // greet: no-auth
   // TCP is a byte stream: a reply may arrive in pieces, so buffer until it is whole.
@@ -761,8 +863,8 @@ function socks5Connect(target, targetPort, onReady, onError) {
   return sock;
 }
 // Uniform dialler used by every outbound path in the daemon.
-function dial(host, port, onReady, onError) {
-  if (useProxy(host)) return socks5Connect(host, port, onReady, onError);
+function dial(host, port, onReady, onError, claimed) {
+  if (useProxy(host, claimed)) return socks5Connect(host, port, onReady, onError);
   const sock = net.connect({ host, port });
   sock.on('error', onError);
   sock.on('connect', () => onReady(sock));
@@ -836,10 +938,15 @@ function tailscaleAddr() {
       if (!/tailscale|^ts\d/i.test(name)) continue;
       for (const a of ifaces[name]) if (a.family === 'IPv4' && !a.internal) return a.address;
     }
-    // Tailscale IPs live in 100.64.0.0/10 even if the iface name is unusual
+    // Tailscale IPs live in 100.64.0.0/10 even if the iface name is unusual.
+    // So do the addresses some internet providers hand out (carrier-grade
+    // NAT): Tailscale's is a single address (/32) and not on a modem or PPP
+    // link. Taking the provider's for a tailnet would bind the peer port to
+    // it and tell the operator that only their tailnet can call.
     for (const name of Object.keys(ifaces)) {
+      if (/^(ppp|wwan|wwp|rmnet|usb|en|eth|wl)/i.test(name)) continue;
       for (const a of ifaces[name]) {
-        if (a.family === 'IPv4' && !a.internal) {
+        if (a.family === 'IPv4' && !a.internal && a.netmask === '255.255.255.255') {
           const o = a.address.split('.').map(Number);
           if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return a.address;
         }
@@ -872,7 +979,8 @@ function contact(host, create) {
    know from sealed mail, "peer:<fp>" for one someone else told us about (a
    room member entry, a contact's mailbox). Nobody can claim them: they are
    the peer's own key. */
-function isPlaceholder(h) { return /^(tor|mbox|peer):/.test(String(h || '')); }
+const PLACEHOLDER = /^(?:tor|mbox|peer):[0-9a-f]{32}$/;
+function isPlaceholder(h) { return PLACEHOLDER.test(String(h || '')); }
 // A contact the operator added or wrote to: not one that only called us
 // (inbound), and not one NodeSignal made itself for a room member, a mailbox
 // or a pinned introduction (auto).
@@ -908,6 +1016,7 @@ function rekeyContact(c, host) {
   const tasks = linkTasks.get(old);
   if (tasks) { linkTasks.delete(old); linkTasks.set(host, tasks); }
   broadcastUi({ type: 'contact.removed', host: old });
+  broadcastUi({ type: 'contact', contact: uiContact(c, true) });    // with its messages: the console knows them under the old name
   return true;
 }
 /* Strangers: anyone can make a key and complete a handshake, so a contact
@@ -916,27 +1025,82 @@ function rekeyContact(c, host) {
    create a new contact per address, within the rate limit, until the disk
    that bitcoind shares is full. Adding or messaging the contact lifts it. */
 const MAX_STRANGERS = 256;                   // inbound-only contacts kept at once
+const STRANGERS_PER_SOURCE = 8;              // ... from one /32 or /64 (Tor and relays count as one source each, below)
+const STRANGERS_HIDDEN = 192;                // ... that came through Tor or a relay, where the source is unknown
 const STRANGER_MSGS = 50;                    // messages kept per inbound-only contact
 const LINK_MAX_FRAMES = 1000, LINK_MAX_MSGS = 200;   // per connection
+const LINK_MAX_HELLOS = 20;                  // a real daemon says hello again only when a setting changes
+const LINK_MAX_SIGS = 3000;                  // room entries looked at per connection
+const sigBudget = (link, n) => (link.sigs = (link.sigs || 0) + n) <= LINK_MAX_SIGS;
 const LINK_MAX_POSTS = 200;                  // posts looked at per connection (each is a signature check)
 let strangerFullLogged = 0;
 // A new record for a peer that called us. Never an existing one: whatever is
 // filed under that key (a contact the operator wrote to, a message waiting)
 // belongs to someone else, and the caller has already matched by key.
+// When the budget is spent, somebody makes room: first whoever never wrote
+// anything (a hello costs nothing, so 256 throwaway keys could otherwise lock
+// out everyone after them), then whoever the operator has read and left
+// unanswered for a day, oldest first. An unread message is never dropped for
+// the next stranger's sake.
 function newStranger(addr) {
-  if (Object.values(state.contacts).filter((x) => x.inbound).length >= MAX_STRANGERS) {
+  const hidden = isPlaceholder(addr), src = hidden ? null : sourceBlock(addr);
+  const all = Object.values(state.contacts).filter((x) => x.inbound);
+  const alike = all.filter((x) => (hidden ? isPlaceholder(x.host) : !isPlaceholder(x.host) && sourceBlock(x.host) === src));
+  const day = Date.now() - 864e5, rank = (x) => (!x.msgs.length ? 0 : !x.unread && (x.lastSeen || 0) < day ? 1 : 9);
+  const quiet = (list) => list.filter((x) => rank(x) < 9).sort((a, b) => rank(a) - rank(b) || (a.lastSeen || 0) - (b.lastSeen || 0))[0];
+  for (const [list, max] of [[alike, hidden ? STRANGERS_HIDDEN : STRANGERS_PER_SOURCE], [all, MAX_STRANGERS]]) {
+    if (list.filter((x) => !x.gone).length < max) continue;
+    const old = quiet(list.filter((x) => !x.gone));
+    if (old) { dropContact(old.host); continue; }
     if (Date.now() - strangerFullLogged > 60000) {
       strangerFullLogged = Date.now();
-      log(`!! refused a new contact from ${addr}: ${MAX_STRANGERS} contacts you never added or wrote to are already stored. Remove some in the console.`);
+      log(`!! refused a new contact from ${addr}: ${max} contacts you never added or wrote to are already stored${list === all ? '' : hidden ? ' from Tor and relays' : ' from that address range'}. Remove some in the console.`);
     }
     return null;
   }
   if (contact(addr, false)) { log(`!! refused a peer as ${addr}: that name already belongs to another contact`); return null; }
   const c = contact(addr, true); c.inbound = true; return c;
 }
+/* Forget a contact and everything that still points at it: its link, queued
+   work, timers. An old link must not go on acknowledging messages into a
+   record nobody can see (c.gone tells it), and an identify or a call that is
+   still running must not bring the contact back. */
+function dropContact(host) {
+  const c = state.contacts[host];
+  if (!c) return false;
+  delete state.contacts[host]; c.gone = true;
+  const l = links.get(host);
+  if (l) { links.delete(host); l.closed = true; l.sock.destroy(); }
+  linkTasks.delete(host); lastDial.delete(host);
+  clearTimeout(idTimers.get(host)); idTimers.delete(host);
+  for (const m of c.msgs) { outText.delete(m.id); vault.cache.delete(m.id); }
+  save();
+  broadcastUi({ type: 'contact.removed', host });
+  return true;
+}
 function pushMsg(c, m) {
-  const cap = c.inbound ? STRANGER_MSGS : 500;
-  c.msgs.push(m); if (c.msgs.length > cap) c.msgs.splice(0, c.msgs.length - cap); save();
+  const cap = chosen(c) ? 500 : STRANGER_MSGS;
+  c.msgs.push(m); if (c.msgs.length > cap) c.msgs.splice(0, c.msgs.length - cap);
+  if (!chosen(c)) trimStrangers();
+  save();
+}
+// All strangers together keep at most STRANGER_BYTES of text. Whoever takes
+// the most loses their oldest message first, so a flood pushes out itself and
+// not the one short message from someone real.
+const STRANGER_BYTES = 2 * 1024 * 1024;
+const msgSize = (m) => 100 + (typeof m.text === 'string' ? Buffer.byteLength(m.text) : typeof m.sealed === 'string' ? m.sealed.length : m.sealed ? JSON.stringify(m.sealed).length : 0);
+function trimStrangers() {
+  let total = 0; const by = [];
+  for (const c of Object.values(state.contacts)) {
+    if (chosen(c) || !c.msgs.length) continue;
+    let n = 0; for (const m of c.msgs) n += msgSize(m);
+    by.push({ c, n }); total += n;
+  }
+  while (total > STRANGER_BYTES) {
+    const most = by.reduce((a, b) => (b.n > a.n ? b : a));
+    if (!most.c.msgs.length) return;
+    const m = most.c.msgs.shift(), n = msgSize(m); most.n -= n; total -= n; vault.cache.delete(m.id);
+  }
 }
 const MSG_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const findMsg = (c, id) => c.msgs.find((m) => m.id === id);
@@ -960,19 +1124,22 @@ function cleanNode(n) {
 // lastSeen only now and then (see onPeerMessage).
 function helloSnapshot(c) {
   const pi = c.peerInfo ? Object.assign({}, c.peerInfo, { connections: null, height: null }) : null;
-  return JSON.stringify([c.nick, c.port, pi, c.peerProto, c.caps, c.signPub, c.skp, c.onion, c.servesMailbox, c.mailboxes, c.discoverable, c.peerPub]);
+  return JSON.stringify([c.nick, c.port, c.helloPort, pi, c.peerProto, c.caps, c.signPub, c.skp, c.onion, c.servesMailbox, c.mailboxes, c.discoverable, c.peerPub]);
 }
 // peerFp: the key this hello arrived under (proven by the handshake).
 function applyHello(c, m, peerFp) {
   const nick = cleanStr(m.nick, 60);
   if (nick && !c.nick) c.nick = nick;
+  // The port it listens on, as it sees it. Behind a forwarded router port
+  // that is not the one to call, so for a contact the operator chose it is
+  // only a second try (dialPlan) and never replaces the port they gave.
   const pp = Number(m.peerPort);
-  if (Number.isInteger(pp) && pp > 0 && pp < 65536) c.port = pp;
+  if (Number.isInteger(pp) && pp > 0 && pp < 65536) { if (chosen(c) && c.port) c.helloPort = pp; else c.port = pp; }
   // A node identity the peer CLAIMS. It never overwrites what we measured
   // ourselves over :8333 (source p2p), only fills in when we have nothing.
   const node = cleanNode(m.node);
   if (node && (!c.peerInfo || c.peerInfo.source === 'claimed')) c.peerInfo = Object.assign({}, c.peerInfo, node);
-  c.peerProto = Number(m.proto) || 2;
+  c.peerProto = Number(m.proto) || PROTO;
   c.lastSeen = Date.now();
   // 1.4 fields. The hello arrives over the authenticated link, so what it
   // says about the peer's own keys and addresses is the peer's word for it.
@@ -992,10 +1159,19 @@ function applyHello(c, m, peerFp) {
 }
 
 /* ------------------------------------------------------------ peer wire (:8788) */
+/* What a peer is told about our node: what the node tells its own peers
+   (user agent, height), nothing that would single it out. Its own onion
+   addresses, exact peer count and pruning height stay here: a peer that came
+   to our onion could match them to a node at a public address. */
+function helloNode() {
+  if (!rpc.ok || !rpc.self) return IMPERSONATED || null;
+  const { ua, impl, version, declared, height, network, pruned } = rpc.self;
+  return { ua, impl, version, declared, height, network, pruned };
+}
 const helloPayload = () => ({ t: 'hello', proto: PROTO, nick: CFG.nick, ua: UA,
-  peerPort: CFG.peerPort, node: rpc.ok ? rpc.self : (IMPERSONATED || null), fp: myIdentity.fp,
+  peerPort: CFG.peerPort, node: helloNode(), fp: myIdentity.fp,
   // 1.4: what this daemon understands, its signing key, how to reach it
-  caps: CAPS, sk: mySign.pub, skp: MY_SKP, onion: myOnion || undefined, pub: CFG.publicHost || undefined,
+  caps: CAPS, sk: mySign.pub, skp: MY_SKP, onion: myOnion || undefined,
   mbox: mailboxServing() || undefined, mbx: state.myMailboxes.length ? state.myMailboxes.map(mbPublic) : undefined,
   disc: discoverable() || undefined });
 
@@ -1046,12 +1222,15 @@ function tofuRecord(c, fp) {
 }
 // An authenticated key we already pinned identifies the contact even if its
 // address changed (dynamic IP, NAT): the key is the identity, not the IP.
+// ...so a contact calling from an address that some other key used before
+// (a VPN exit, a shared or recycled address) is still that contact.
 function contactFor(addr, fp) {
   // From loopback (Tor), the address belongs to nobody: only the key counts.
-  if (!isLoopback(addr)) { const c = state.contacts[addr]; if (c) return c; }
+  const at = isLoopback(addr) ? null : state.contacts[addr];
+  if (at && (!at.peerFp || at.peerFp === fp)) return at;
   const byKey = contactByKey(fp);
   if (byKey) { if (!isLoopback(addr)) byKey.lastAddr = addr; return byKey; }
-  return null;
+  return at || null;
 }
 
 /* ---- links: one authenticated session, either direction ---------------
@@ -1060,7 +1239,7 @@ function contactFor(addr, fp) {
    queued for it goes back over its own connection. So only one of two
    operators needs to be reachable. */
 const links = new Map();                     // contact host -> live link
-const LINK_IDLE_MS = 2500, LINK_MAX_MS = 30000;
+const LINK_IDLE_MS = 2500, LINK_HELLO_MS = 15000, LINK_MAX_MS = 45000;
 /* Sizes. A Noise frame carries at most 65535 bytes, tag included, so one
    JSON frame may be 65519 bytes; anything batched (posts, room items, mail,
    introductions) is cut to FRAME_BUDGET bytes per frame. A peer that stops
@@ -1081,10 +1260,14 @@ function batches(items, max, reserve = 512) {
   if (cur.length) out.push(cur);
   return out;
 }
-function openLink(sock, { initiator, addr, peerFp, proto, session }) {
-  const link = { sock, initiator, addr, peerFp, proto, contact: null, unacked: new Set(), closed: false, helloSent: false, peerHello: false };
+function openLink(sock, { initiator, addr, peerFp, session }) {
+  const link = { sock, initiator, addr, peerFp, contact: null, unacked: new Set(), closed: false, helloSent: false, peerHello: false };
+  // msg3 of the handshake shows the peer who we are: it is sent when the
+  // caller has seen peerFp and still wants to talk, or with the first frame.
+  link.finish = () => { if (link.msg3) { const m3 = link.msg3; link.msg3 = null; sendFrame(sock, m3); } };
   link.send = (obj) => {
     if (link.closed) return;
+    link.finish();
     const json = JSON.stringify(obj);
     if (Buffer.byteLength(json) > FRAME_MAX) { log(`!! not sent to ${addr}: a "${obj.t}" frame over ${FRAME_MAX} bytes`); return; }
     sendFrame(sock, session.encrypt(json));
@@ -1095,10 +1278,12 @@ function openLink(sock, { initiator, addr, peerFp, proto, session }) {
   };
   link.close = () => { if (link.closed) return; link.closed = true; try { sock.end(); } catch { } setTimeout(() => sock.destroy(), 1000).unref(); };
   // The dialling side hangs up once nothing is in flight and the line is quiet.
+  // Before its hello has come back the line only looks quiet: over Tor one
+  // round trip can take seconds.
   link.touch = () => {
-    if (!initiator) return;
+    if (!initiator || link.closed) return;
     clearTimeout(link.idle);
-    link.idle = setTimeout(() => (link.unacked.size ? link.touch() : link.close()), LINK_IDLE_MS);
+    link.idle = setTimeout(() => (link.unacked.size ? link.touch() : link.close()), link.peerHello || link.onJson ? LINK_IDLE_MS : LINK_HELLO_MS);
   };
   const hard = setTimeout(() => link.close(), LINK_MAX_MS); hard.unref();
   sock.once('close', () => {
@@ -1115,13 +1300,22 @@ function openLink(sock, { initiator, addr, peerFp, proto, session }) {
     if (++link.frames > LINK_MAX_FRAMES) { sock.destroy(); return; }
     let m;
     try { m = JSON.parse(session.decrypt(frame)); } catch { sock.destroy(); return; }
-    if (m && typeof m === 'object') onPeerMessage(link, m);
+    if (!m || typeof m !== 'object') return;
+    if (link.onJson) { link.touch(); link.onJson(m); } else onPeerMessage(link, m);
   };
   return link;
 }
 function bindLink(link, c) {
   link.contact = c;
   if (!links.has(c.host) || links.get(c.host).closed) links.set(c.host, link);
+}
+// A stranger's first message or hello: only now is a record made for it.
+function bindStranger(link) {
+  const c = contactByKey(link.peerFp) || newStranger(strangerHost(link));
+  if (!c) { link.sock.destroy(); return null; }
+  if (c.host === 'peer:' + link.peerFp && !c.addr) c.addr = link.addr;    // where it called from; its key must answer there
+  tofuRecord(c, link.peerFp); bindLink(link, c);
+  return c;
 }
 /* Requests whose answer can be large are answered one at a time per link,
    the next only once the last answer has left our write buffer, and at most
@@ -1145,19 +1339,43 @@ function pumpReqs(link) {
   if (link.sock.writableNeedDrain) link.sock.once('drain', next); else setImmediate(next);
 }
 
+// The peer called from the address of a contact, with a key that is not (or
+// not yet) the one pinned for it, and now speaks as itself.
+function claimAddress(link) {
+  const c = link.claims; link.claims = null;
+  if (c.gone) return true;
+  // Whoever is filed there called us once and the operator never chose them:
+  // they hold no claim to the address, so another key is not a "changed key".
+  // One that never wrote makes way; otherwise the new caller gets its own
+  // record under its key (strangerHost).
+  if (!chosen(c) && c.peerFp && c.peerFp !== link.peerFp) { if (!c.msgs.length) dropContact(c.host); return true; }
+  if (!tofuCheck(c, link.peerFp)) { link.sock.destroy(); return false; }
+  tofuRecord(c, link.peerFp); bindLink(link, c);
+  return true;
+}
+
 function onPeerMessage(link, m) {
+  // The contact was removed, or a new key was accepted, while the link was up.
+  if (link.contact && (link.contact.gone || link.contact.peerFp !== link.peerFp)) { link.sock.destroy(); return; }
   link.touch();
+  // Mail left by someone who does not say who they are (depositAt): the only
+  // thing a link without a hello may do. Its key was made for this one call,
+  // so it is never compared with, or pinned on, the contact at that address.
+  if (m.t === 'mb-put' && !link.contact && !link.initiator) { takeDeposit(link, m, true); return; }
+  if (link.claims && !claimAddress(link)) return;
   if (m.t === 'hello') {
+    if ((link.hellos = (link.hellos || 0) + 1) > LINK_MAX_HELLOS) { link.sock.destroy(); return; }
     let c = link.contact;
     if (!c) {
+      // Our own call to a node peer that advertises NodeSignal, or such a
+      // call to us: noted beside the peer on the map, no contact is made.
+      if (link.call || m.probe === true) { onFoundHello(link, m); return; }
       // First authenticated hello from a stranger: only now is state created.
-      c = newStranger(strangerHost(link, m));
-      if (!c) { link.sock.destroy(); return; }
-      if (!tofuCheck(c, link.peerFp)) { link.sock.destroy(); return; }
-      tofuRecord(c, link.peerFp);
-      bindLink(link, c);
+      c = bindStranger(link);
+      if (!c) return;
       if (!isPlaceholder(c.host) && !isLoopback(c.host)) scheduleIdentify(c.host, 1000);
     }
+    if (link.call && link.call.busy) onFoundHello(link, m);
     // Write state.json only when the hello changed something: every check-in
     // is a hello, and the file holds the whole history.
     const before = helloSnapshot(c);
@@ -1173,13 +1391,8 @@ function onPeerMessage(link, m) {
   }
   if (m.t === 'msg') {
     if (++link.msgs > LINK_MAX_MSGS) { link.sock.destroy(); return; }
-    let c = link.contact;
-    if (!c) {                                 // v2 peers may skip hello
-      c = newStranger(strangerHost(link, {}));
-      if (!c) { link.sock.destroy(); return; }
-      if (!tofuCheck(c, link.peerFp)) { link.sock.destroy(); return; }
-      tofuRecord(c, link.peerFp); bindLink(link, c);
-    }
+    const c = link.contact || bindStranger(link);
+    if (!c) return;
     // Keep newlines and tabs; drop every other control character.
     const text = typeof m.text === 'string'
       ? m.text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, 4000) : '';
@@ -1195,8 +1408,8 @@ function onPeerMessage(link, m) {
     c.unread++; pushMsg(c, rec);
     link.send({ t: 'ack', id: rec.id });
     log(`msg from ${c.nick || c.host} [${link.peerFp.slice(0, 12)}...] via ${link.initiator ? 'our' : 'their'} connection`);
-    broadcastUi({ type: 'chat.recv', host: c.host, msg: publicMsg(rec), unread: c.unread });
     broadcastUi({ type: 'contact', contact: uiContact(c) });
+    broadcastUi({ type: 'chat.recv', host: c.host, msg: publicMsg(rec), unread: c.unread });
     return;
   }
   if (m.t === 'ack') {
@@ -1228,7 +1441,7 @@ const seenSaved = new WeakMap();             // contact -> when a hello last sav
    its waiting messages, or make us dial and identify a host of their
    choosing. The onion stays a way to call back through Tor (applyHello). */
 function strangerHost(link) {
-  return isLoopback(link.addr) ? 'tor:' + link.peerFp : link.addr;
+  return isLoopback(link.addr) ? 'tor:' + link.peerFp : state.contacts[link.addr] ? 'peer:' + link.peerFp : link.addr;
 }
 
 /* ==========================================================================
@@ -1239,11 +1452,12 @@ function strangerHost(link) {
    is up and both hellos are exchanged, afterHello() syncs whatever both
    sides support, so the regular check-ins also keep feeds, rooms and
    mailboxes current. Everything a peer sends is checked and capped. */
-const CAPS = ['social1', 'rooms1', 'mbox1', 'who1'];
+const CAPS = ['social1', 'rooms1', 'mbox1', 'mbox2', 'who1'];
 const hasCap = (c, cap) => !!(c && Array.isArray(c.caps) && c.caps.includes(cap));
 const isLoopback = (h) => h === '127.0.0.1' || h === '::1';
 const validOnion = (h) => typeof h === 'string' && social.ONION_RE.test(h);
-const FP_RE = /^[0-9a-f]{32}$/;
+// (typeof first: RegExp.test() turns an array holding one fingerprint into that string)
+const isFp = (v) => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
 let myOnion = CFG.onion === 'external' && validOnion(CFG.onionAddress) ? CFG.onionAddress : null;
 const discoverable = () => setting('discoverable', boolOpt('discoverable'));
 // How other operators reach this daemon: for contact links, room member
@@ -1253,18 +1467,22 @@ function myReach() {
   if (CFG.publicHost) return { host: CFG.publicHost, port: CFG.peerPort };
   return null;
 }
-const mbPublic = (mb) => ({ host: mb.host, port: mb.port, fp: mb.fp });
+// v: 2 says the relay takes mail from senders who do not identify themselves
+const mbPublic = (mb) => ({ host: mb.host, port: mb.port, fp: mb.fp, v: hasCap(contactByKey(mb.fp), 'mbox2') ? 2 : undefined });
 // A host from a peer that may become a contact key or be dialled: an IP,
 // a name or an onion; never a placeholder, loopback or a reserved name.
-const peerHostOk = (h) => typeof h === 'string' && /^[A-Za-z0-9.:\-[\]]{1,255}$/.test(h) && !RESERVED_KEYS.has(h) && !isLoopback(h) && !isPlaceholder(h);
+// a hostname, IPv4 or bare IPv6 address, as it is dialled: no port, no
+// trailing dot (either would turn an onion into a DNS question)
+const hostShape = (h) => typeof h === 'string' && (/^(?!.*\.\.)[A-Za-z0-9](?:[A-Za-z0-9.-]{0,253}[A-Za-z0-9])?$/.test(h) || net.isIPv6(h));
+const peerHostOk = (h) => hostShape(h) && !RESERVED_KEYS.has(h) && !isLoopback(h) && !/^(?:0\.0\.0\.0|::|(?:.*\.)?localhost)$/i.test(h);
 function cleanMailboxes(v) {
   if (!Array.isArray(v)) return [];
   const out = [];
   for (const x of v.slice(0, 2)) {
     if (!x || typeof x !== 'object') continue;
     const host = cleanStr(x.host, 255), port = Number(x.port);
-    if (!peerHostOk(host) || !FP_RE.test(x.fp) || !(Number.isInteger(port) && port > 0 && port < 65536)) continue;
-    out.push({ host, port, fp: x.fp });
+    if (!peerHostOk(host) || !isFp(x.fp) || !(Number.isInteger(port) && port > 0 && port < 65536)) continue;
+    out.push(x.v === 2 ? { host, port, fp: x.fp, v: 2 } : { host, port, fp: x.fp });
   }
   return out;
 }
@@ -1283,9 +1501,12 @@ function cleanMailboxes(v) {
    on a record there that has none yet, and a placeholder for the same key
    moves there. */
 const MAX_AUTO = 256;
+// a room we are in, or our own relay, still needs this key
+const neededFp = (fp) => state.myMailboxes.some((mb) => mb.fp === fp)
+  || feedStore.roomList().some((r) => r.joined && [...r.members.values()].some((m) => m.fp === fp && !m.left));
 let autoFullLogged = 0;
 function ensureContact({ host, port, fp, nick, hidden = true }, { operator = false } = {}) {
-  if (!FP_RE.test(fp) || fp === myIdentity.fp) return null;
+  if (!isFp(fp) || fp === myIdentity.fp) return null;
   const okPort = Number.isInteger(port) && port > 0 && port < 65536;
   const byKey = contactByKey(fp);
   if (byKey) {
@@ -1300,7 +1521,11 @@ function ensureContact({ host, port, fp, nick, hidden = true }, { operator = fal
   if (!peerHostOk(host)) return null;
   if (!operator) {
     if (contact('peer:' + fp, false)) return null;
-    if (Object.values(state.contacts).filter((x) => x.auto).length >= MAX_AUTO) {
+    const autos = Object.values(state.contacts).filter((x) => x.auto);
+    const idle = autos.length >= MAX_AUTO && autos.filter((x) => !x.msgs.length && !links.has(x.host) && !linkTasks.has(x.host) && !neededFp(x.peerFp))
+      .sort((a, b) => (a.lastSeen || 0) - (b.lastSeen || 0))[0];
+    if (idle) dropContact(idle.host);
+    else if (autos.length >= MAX_AUTO) {
       if (Date.now() - autoFullLogged > 60000) { autoFullLogged = Date.now(); log(`!! not adding ${host} for a room or mailbox: ${MAX_AUTO} such contacts are stored already`); }
       return null;
     }
@@ -1440,6 +1665,24 @@ function fanOutRoom(r, items) {
   }
   return n;
 }
+// Our entry in a room carries the address the others dial. Sign a new one when
+// that address, the port or our name changed, and once a week: 1.4 daemons do
+// not take an entry older than 30 days, so without this nobody running 1.4
+// could join a room after its first month. While Tor is still starting we
+// have no address, and the old entry stays.
+const MEMBER_FRESH_MS = 7 * 864e5;
+function refreshMemberships() {
+  for (const r of feedStore.roomList()) {
+    if (!r.joined) continue;
+    const have = r.members.get(mySign.pub), mine = myMember(r.def.room);
+    if (have && have.host && !mine.host) continue;
+    const same = have && have.host === mine.host && have.port === mine.port && have.nick === mine.nick;
+    if (same && Date.now() - have.ts < MEMBER_FRESH_MS) continue;
+    const st = feedStore.addMember(mine).status;
+    if (st !== 'new' && st !== 'updated') continue;
+    saveSocial(); fanOutRoom(r, [mine]);
+  }
+}
 function sendRoomItems(link, room, items) {
   for (const b of batches(items, 20)) link.send({ t: 'room-items', room, items: b });
 }
@@ -1455,18 +1698,20 @@ function parseRoomLink(s) {
   if (!m) throw new Error('not a NodeSignal room link');
   const q = new URLSearchParams(m[2]);
   const host = (q.get('host') || '').replace(/^\[|\]$/g, ''), port = Number(q.get('port') || CFG.peerPort), fp = (q.get('fp') || '').toLowerCase();
-  if (!host || !FP_RE.test(fp) || !(Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('the room link is incomplete');
+  if (!host || !isFp(fp) || !(Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('the room link is incomplete');
   // the same rule as a contact link: the host becomes a contact key
   if (!/^[A-Za-z0-9.:-]{1,255}$/.test(host) || RESERVED_KEYS.has(host)) throw new Error('the room link has no usable address');
   return { room: m[1], name: cleanStr(q.get('name') || '', 60), host, port, fp };
 }
 
-/* ---- mailboxes ---------------------------------------------------------
-   A reachable operator who opted in holds sealed mail for operators it
-   cannot otherwise reach. The sealed box (mailbox.js) hides the text from
-   the mailbox. The sender deposits over its own authenticated link, so
-   the mailbox does learn who writes to whom, when, and how much: say so
-   wherever the feature is offered. */
+/* ---- mailboxes (the console calls them relays) --------------------------
+   A reachable operator who opted in holds sealed mail for operators who are
+   offline or cannot be called. The sealed box (mailbox.js) hides the text
+   and the sender. Since 1.5 the deposit link hides the sender too: it uses a
+   key made for that one deposit and says no hello, so the relay learns the
+   recipient, the time, a rounded size, and the address the call came from
+   (a Tor circuit when the relay is an onion). A 1.4 relay takes mail only
+   over the sender's normal link, and so still learns who writes to whom. */
 const MB_MAX_BLOB = 16 * 1024;
 const MB_REPLY_BYTES = 512 * 1024;           // base64 per mb-get answer
 function mailboxContact(mb) { return ensureContact({ host: mb.host, port: mb.port, fp: mb.fp }); }
@@ -1477,97 +1722,165 @@ function sealFor(c, payload) {
   if (!c.peerPub || !c.peerFp) throw new Error('no public key for ' + (c.nick || c.host) + ' yet');
   const pub = Buffer.from(c.peerPub, 'base64');
   if (pub.length !== 32 || noise.fingerprintRaw(pub) !== c.peerFp) throw new Error('the stored public key for ' + (c.nick || c.host) + ' is not the pinned one');
+  // Padded to 1, 2, 4 ... KB, so the size says little about the text and a
+  // receipt looks like a short message.
+  const len = Buffer.byteLength(JSON.stringify(Object.assign({ pad: '' }, payload)));
+  let size = 1024; while (size < len) size *= 2;
+  size = Math.min(size, MB_MAX_BLOB - mailbox.OVERHEAD);
+  if (size > len) payload = Object.assign({ pad: ' '.repeat(size - len) }, payload);
   const blob = mailbox.seal({ senderPrivRaw: myIdentity.privRaw, senderPubRaw: myIdentity.pubRaw,
     recipientPubRaw: pub, plaintext: Buffer.from(JSON.stringify(payload)) });
   if (blob.length > MB_MAX_BLOB) throw new Error('too large for a mailbox');
   return blob.toString('base64');
 }
 const myReturnAddress = () => ({ reply: myReach() || undefined, mbx: state.myMailboxes.length ? state.myMailboxes.map(mbPublic) : undefined, sk: mySign.pub, skp: MY_SKP, nick: CFG.nick });
+/* One sealed blob, left at a relay under a key used once. No hello: the relay
+   gets the recipient's fingerprint, the blob and nothing about us. The relay
+   itself must answer with the key the recipient named for it. At most four
+   at a time; the rest wait. */
+const deposits = { active: 0, waiting: [] };
+function depositAt(mb, to, blob, cb, wanted) {
+  if (deposits.waiting.length >= 200) return cb(new Error('too many deposits waiting'));
+  deposits.waiting.push(() => dialNoise(mb.host, mb.port, noise.loadIdentity(noise.newIdentity()), (err, link) => {
+    let over = false;
+    const end = (e) => {
+      if (over) return; over = true; clearTimeout(timer);
+      if (link) link.close();
+      deposits.active--; pumpDeposits(); cb(e || null);
+    };
+    const timer = setTimeout(() => end(new Error('the relay did not confirm')), 20000);
+    if (err) return end(err);
+    if (link.peerFp !== mb.fp) return end(new Error('the relay answered with a different key'));
+    if (!wanted()) return end(new Error('no longer wanted'));
+    const id = mailbox.newDepositId();       // never the message id: the relay could match the two
+    link.onJson = (m) => { if (m.id === id && m.t === 'mb-put-ok') end(); else if (m.id === id && m.t === 'mb-put-err') end(new Error(cleanStr(m.error, 120) || 'refused')); };
+    link.sock.once('close', () => end(new Error('the relay hung up')));
+    link.send({ t: 'mb-put', to, id, blob });
+  }, true));
+  pumpDeposits();
+}
+function pumpDeposits() {
+  while (deposits.active < 4 && deposits.waiting.length) { deposits.active++; deposits.waiting.shift()(); }
+}
+// Leave a sealed payload at the recipient's relay. cb(err, name of the relay)
+// wanted(): asked again just before it is sent, in case it was cancelled.
+function relayTo(c, payload, cb, wanted = () => true) {
+  // not while its key is in doubt: a different key answered at its address
+  if (!chosen(c) || !c.mailboxes || !c.mailboxes.length || !c.peerPub || c.pendingFp) return false;
+  const mb = c.mailboxes[0];
+  if (mb.fp === myIdentity.fp || mb.fp === c.peerFp) return false;           // we are its relay: it collects over our own link
+  let blob;
+  try { blob = sealFor(c, Object.assign(payload, myReturnAddress(), { at: Date.now() })); }
+  catch (e) { log(`relay for ${c.nick || c.host}: ${e.message}`); return false; }
+  const name = nameForFp(mb.fp) || mb.host;
+  if (mb.v === 2) { depositAt(mb, c.peerFp, blob, (e) => cb(e, name), wanted); return true; }
+  const mc = mailboxContact(mb);             // a 1.4 relay: over our normal link
+  if (!mc || mc === c) return false;
+  withLink(mc, (l) => {
+    if (c.gone || !wanted()) return;
+    const id = mailbox.newDepositId();
+    (l.deposits || (l.deposits = new Map())).set(id, (e) => cb(e, mc.nick || mc.host));
+    l.send({ t: 'mb-put', to: c.peerFp, id, blob });
+  });
+  return true;
+}
 // Leave a message at the recipient's mailbox when it cannot be reached directly.
 function depositMessage(c, m) {
-  // not while its key is in doubt: a different key answered at its address
-  if (!c.mailboxes || !c.mailboxes.length || !c.peerPub || m.heldAt || c.pendingFp) return;
-  if (Date.now() - (m.mbTriedAt || 0) < 10 * 60e3) return;
+  if (m.heldAt || Date.now() - (m.mbTriedAt || 0) < 10 * 60e3 * CFG.retryScale) return;
   const text = textOf(m);
   if (text == null) return;
+  if (!relayTo(c, { k: 'msg', id: m.id, ts: m.ts, text }, (err, name) => {
+    if (err) { log(`relay ${name} did not take mail for ${c.nick || c.host}: ${err.message}`); return; }
+    if (c.gone || !deliverable(m)) return;
+    m.status = 'held'; m.heldAt = name; m.heldSince = Date.now(); m.error = null; save();
+    broadcastUi({ type: 'chat.status', host: c.host, id: m.id, status: 'held', error: null, heldAt: name });
+  }, () => !c.gone && deliverable(m))) return;
   m.mbTriedAt = Date.now();
-  const mb = c.mailboxes[0], mc = mailboxContact(mb);
-  if (!mc || mc === c) return;
-  let blob;
-  try { blob = sealFor(c, Object.assign({ k: 'msg', id: m.id, ts: m.ts, text }, myReturnAddress())); }
-  catch (e) { log(`mailbox for ${c.nick || c.host}: ${e.message}`); return; }
-  // a fresh deposit id, so the mailbox cannot match it to the message id
-  const did = mailbox.newDepositId();
-  withLink(mc, (l) => {
-    (l.deposits || (l.deposits = new Map())).set(did, { c, m });
-    l.send({ t: 'mb-put', to: c.peerFp, id: did, blob });
-  });
 }
-function depositReceipt(c, ids) {
-  if (!c.mailboxes || !c.mailboxes.length || !c.peerPub) return;
-  const mc = mailboxContact(c.mailboxes[0]);
-  if (!mc || mc === c) return;
-  let blob;
-  try { blob = sealFor(c, Object.assign({ k: 'receipt', ids: ids.slice(0, 50) }, myReturnAddress())); } catch { return; }
-  withLink(mc, (l) => l.send({ t: 'mb-put', to: c.peerFp, id: mailbox.newDepositId(), blob }));
-}
+function depositReceipt(c, ids) { relayTo(c, { k: 'receipt', ids: ids.slice(0, 50) }, () => { }); }
 // One sealed item fetched from our mailbox. Returns true when it can be
-// acknowledged (handled, or never readable).
+// acknowledged: handled, or never readable.
 function onMailboxItem(item) {
-  let opened, p;
-  try {
-    opened = mailbox.open({ recipientPrivRaw: myIdentity.privRaw, recipientPubRaw: myIdentity.pubRaw, blob: Buffer.from(String(item.blob || ''), 'base64') });
-    p = JSON.parse(opened.plaintext.toString('utf8'));
-  } catch { return true; }
+  try { return readMailboxItem(item); }
+  catch (e) { log('mail that could not be read was dropped: ' + e.message); return true; }   // one bad item must not block the rest
+}
+const MAIL_MAX_AGE = 30 * 864e5;             // relays keep mail 7 days: anything older is an old copy played back
+function readMailboxItem(item) {
+  const opened = mailbox.open({ recipientPrivRaw: myIdentity.privRaw, recipientPubRaw: myIdentity.pubRaw, blob: Buffer.from(String(item.blob || ''), 'base64') });
+  const p = JSON.parse(opened.plaintext.toString('utf8'));
   if (!p || typeof p !== 'object') return true;
-  const fp = noise.fingerprintRaw(opened.senderPubRaw);
+  const fp = noise.fingerprintRaw(opened.senderPubRaw), now = Date.now();
   if (fp === myIdentity.fp) return true;
+  const at = Number.isFinite(p.at) ? p.at : Number.isFinite(p.ts) ? p.ts : now;
+  if (at < now - MAIL_MAX_AGE) return true;
   const reply = p.reply && typeof p.reply === 'object' ? p.reply : null;
   // The sender is its key (the seal proves it). The address it names is its
   // word only: a new key is filed as "mbox:<fp>", never under that address,
   // which may be a contact the operator wrote to.
   let c = contactByKey(fp);
   if (!c) {
+    if (p.k !== 'msg') return true;          // a receipt from nobody we know
     c = newStranger('mbox:' + fp);
-    if (!c) return false;
+    // Taken off the relay all the same: left there, fifty of these would
+    // hide everything that came after them.
+    if (!c) { log(`mail from an unknown sender [${fp.slice(0, 12)}...] dropped: too many unanswered strangers already`); return true; }
     c.peerFp = fp;
   }
   c.peerPub = opened.senderPubRaw.toString('base64');
-  if (reply && Number.isInteger(reply.port) && reply.port > 0 && reply.port < 65536) c.port = reply.port;
-  // its onion: a way back through Tor, where the pinned key must answer
-  if (reply && validOnion(reply.host)) c.onion = reply.host;
-  const mbx = cleanMailboxes(p.mbx); if (mbx.length) c.mailboxes = mbx;
+  if (at >= (c.mailAt || 0)) {               // an older letter says nothing about where it is now
+    c.mailAt = Math.min(at, now);
+    if (reply && Number.isInteger(reply.port) && reply.port > 0 && reply.port < 65536) { if (chosen(c)) c.helloPort = reply.port; else c.port = reply.port; }
+    // where it can be answered. The pinned key must answer there, and nothing
+    // is dialled before the operator answers (confirmMail).
+    if (reply && validOnion(reply.host)) c.onion = reply.host;
+    else if (reply && isPlaceholder(c.host) && peerHostOk(reply.host)) c.addr = reply.host;
+    const mbx = cleanMailboxes(p.mbx); if (mbx.length) c.mailboxes = mbx;
+  }
   if (social.isPub(p.sk) && !c.signPub && social.checkBinding(p.sk, p.skp, fp)) { c.signPub = p.sk; c.skp = p.skp; }
   if (!c.nick && typeof p.nick === 'string') c.nick = cleanStr(p.nick, 60);
+  let rec = null;
   if (p.k === 'msg') {
     const id = typeof p.id === 'string' && MSG_ID.test(p.id) ? p.id : null;
     const text = typeof p.text === 'string' ? p.text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, 4000) : '';
     if (!id || !text) return true;
-    c.established = true; c.lastSeen = Date.now();
+    c.established = true; c.lastSeen = now;
     if (!findMsg(c, id)) {
-      const now = Date.now();
-      const ts = Number.isFinite(p.ts) && p.ts > now - 30 * 864e5 && p.ts < now + 5 * 60000 ? p.ts : now;
-      const rec = { id, from: 'them', ts, viaMailbox: true };
+      const ts = Number.isFinite(p.ts) && p.ts > now - MAIL_MAX_AGE && p.ts < now + 5 * 60000 ? p.ts : now;
+      rec = { id, from: 'them', ts, viaMailbox: true };
       storeText(rec, text); c.unread++; pushMsg(c, rec);
-      log(`msg from ${c.nick || c.host} [${fp.slice(0, 12)}...] via a mailbox`);
-      broadcastUi({ type: 'chat.recv', host: c.host, msg: publicMsg(rec), unread: c.unread });
+      log(`msg from ${c.nick || c.host} [${fp.slice(0, 12)}...] via a relay`);
     }
-    // tell the sender: through their mailbox if they have one, and directly if they answer
-    depositReceipt(c, [id]);
-    if (dialTargets(c).length) withLink(c, (l) => l.send({ t: 'ack', id }));
+    confirmMail(c, id);
   } else if (p.k === 'receipt' && Array.isArray(p.ids)) {
     for (const id of p.ids.slice(0, 50)) {
-      const rec = typeof id === 'string' ? findMsg(c, id) : null;
-      if (rec && rec.from === 'me' && rec.status !== 'delivered') {
-        rec.status = 'delivered'; delete rec.error; delete rec.nextTry; outText.delete(rec.id);
-        broadcastUi({ type: 'chat.status', host: c.host, id: rec.id, status: 'delivered' });
+      const m = typeof id === 'string' ? findMsg(c, id) : null;
+      if (m && m.from === 'me' && m.status !== 'delivered') {
+        m.status = 'delivered'; delete m.error; delete m.nextTry; outText.delete(m.id);
+        broadcastUi({ type: 'chat.status', host: c.host, id: m.id, status: 'delivered' });
       }
     }
-    c.established = true; c.lastSeen = Date.now();
+    c.established = true; c.lastSeen = now;
   }
   save();
   broadcastUi({ type: 'contact', contact: uiContact(c) });
+  if (rec) broadcastUi({ type: 'chat.recv', host: c.host, msg: publicMsg(rec), unread: c.unread });
   return true;
+}
+/* Tell the sender their mail arrived: through their relay, and directly if
+   they answer. Only for a contact the operator chose. The way back is
+   whatever the letter says, so for a stranger it would be a call to a host of
+   their choosing, which learns our address and that we are here, for the
+   price of one letter. A stranger is told once the operator answers. */
+function confirmMail(c, id) {
+  if (!chosen(c)) { c.owed = (c.owed || []).filter((x) => x !== id).concat(id).slice(-50); return; }
+  depositReceipt(c, [id]);
+  if (dialTargets(c).length) withLink(c, (l) => l.send({ t: 'ack', id }));
+}
+// The operator wrote to it or added it.
+function nowChosen(c) {
+  delete c.inbound; delete c.auto; delete c.hidden;
+  const owed = c.owed; delete c.owed;
+  if (owed && owed.length) { depositReceipt(c, owed); withLink(c, (l) => { for (const id of owed) l.send({ t: 'ack', id }); }); }
 }
 function mailboxTick() {
   for (const mb of state.myMailboxes) { const c = mailboxContact(mb); if (c) pokeMailbox(c); }
@@ -1577,6 +1890,38 @@ function mailboxTick() {
     pendingJoins.delete(room);
     broadcastUi({ type: 'room.error', room, error: 'the person who invited you did not answer; try again when they are online' });
   }
+}
+
+function settleDeposit(link, m, err) {
+  const cb = link.deposits && link.deposits.get(m.id);
+  if (cb) { link.deposits.delete(m.id); cb(err); }
+}
+/* We are the relay: someone leaves mail for a contact who asked us to hold
+   it. A depositor the operator does not know (one without a hello always is)
+   fills at most half of the space (mailbox.js), a few items per connection,
+   and only so many per source address over time. */
+const putBuckets = new Map();
+function putOk(link) {
+  const tor = isLoopback(link.addr), key = sourceBlock(link.addr), burst = tor ? 200 : 25, every = tor ? 2000 : 30000, now = Date.now();
+  let b = putBuckets.get(key);
+  if (b) putBuckets.delete(key); else { if (putBuckets.size >= 4096) putBuckets.delete(putBuckets.keys().next().value); b = { tokens: burst, ts: now }; }
+  putBuckets.set(key, b);
+  const refill = Math.floor((now - b.ts) / every);
+  if (refill > 0) { b.tokens = Math.min(burst, b.tokens + refill); b.ts = now; }
+  if (b.tokens <= 0) return false;
+  b.tokens--; return true;
+}
+function takeDeposit(link, m, stranger) {
+  const id = typeof m.id === 'string' ? m.id.slice(0, 64) : '', no = (error) => link.send({ t: 'mb-put-err', id, error });
+  if (!mailboxServing()) return no('this daemon does not run a mailbox');
+  if ((link.puts = (link.puts || 0) + 1) > (stranger ? 5 : 50)) return no('too many at once');
+  if (stranger && !putOk(link)) return no('too many from there, try later');
+  const blob = Buffer.from(typeof m.blob === 'string' ? m.blob : '', 'base64');
+  if (!isFp(m.to)) return no('bad recipient');
+  if (blob.length > MB_MAX_BLOB) return no('too large');
+  const r = openMailboxStore().deposit(m.to, { id, blob }, Date.now(), { stranger });
+  if (!r.ok) return no(r.error);
+  saveMailbox(); link.send({ t: 'mb-put-ok', id });
 }
 
 /* ---- the frames ---------------------------------------------------------- */
@@ -1641,9 +1986,16 @@ const SOCIAL_FRAMES = {
     if (!def || typeof def !== 'object' || typeof def.room !== 'string') return;
     const joining = pendingJoins.has(def.room), have = feedStore.room(def.room);
     if (!joining && !(have && have.joined)) return;              // nobody asked for this room
+    if (!sigBudget(link, 1)) return;
     const res = feedStore.addRoom(def, { joined: true });
     if (res.status === 'rejected') { broadcastUi({ type: 'room.error', room: def.room, error: res.error }); return; }
-    if (Array.isArray(m.members)) for (const x of m.members.slice(0, 100)) if (x && x.room === def.room) feedStore.addMember(x);
+    let changed = res.status === 'new' || joining;
+    if (Array.isArray(m.members)) for (const x of m.members.slice(0, 100)) {
+      if (!x || x.room !== def.room || !sigBudget(link, 1)) continue;
+      const st = feedStore.addMember(x).status;
+      if (st === 'new' || st === 'updated') changed = true;
+    }
+    if (!changed) return;
     if (joining) {
       pendingJoins.delete(def.room);
       const mine = myMember(def.room);
@@ -1660,6 +2012,7 @@ const SOCIAL_FRAMES = {
     let changed = false;
     for (const it of m.items.slice(0, 50)) {
       if (!it || typeof it !== 'object' || it.room !== r.def.room) continue;
+      if (!sigBudget(link, 1)) return;       // roomAt stays where it was: the rest comes with the next sync
       const res = it.k === 'member' ? feedStore.addMember(it) : it.k === 'roommsg' ? feedStore.addRoomMsg(it, { via: link.peerFp }) : { status: 'rejected' };
       if (res.status === 'new' || res.status === 'updated') changed = true;
     }
@@ -1700,7 +2053,7 @@ const SOCIAL_FRAMES = {
     const via = c.nick || c.host;
     for (const it of m.items.slice(0, 100)) {
       if (++link.whoTaken > 100) { link.whoAsked = false; break; }
-      if (!it || typeof it !== 'object' || !FP_RE.test(it.fp) || it.fp === myIdentity.fp || it.fp === link.peerFp) continue;
+      if (!it || typeof it !== 'object' || !isFp(it.fp) || it.fp === myIdentity.fp || it.fp === link.peerFp) continue;
       if (Object.values(state.contacts).some((x) => x.peerFp === it.fp && !x.hidden && !x.inbound)) continue;
       const host = cleanStr(it.host, 255), port = Number(it.port);
       if (!peerHostOk(host) || !(Number.isInteger(port) && port > 0 && port < 65536)) continue;
@@ -1731,28 +2084,10 @@ const SOCIAL_FRAMES = {
     else link.send({ t: 'mb-reg-err', error: 'this mailbox is full' });
   },
   'mb-reg-ok'(link) { const mb = state.myMailboxes.find((x) => x.fp === link.peerFp); if (mb && !mb.ok) { mb.ok = true; delete mb.error; save(); broadcastState(); } },
-  'mb-reg-err'(link, c, m) { const mb = state.myMailboxes.find((x) => x.fp === link.peerFp); if (mb) { mb.ok = false; mb.error = cleanStr(m.error, 120) || 'refused'; save(); broadcastState(); } },
-  'mb-put'(link, c, m) {
-    const id = typeof m.id === 'string' ? m.id : '';
-    if (!mailboxServing()) { link.send({ t: 'mb-put-err', id, error: 'this daemon does not run a mailbox' }); return; }
-    if ((link.puts = (link.puts || 0) + 1) > 50) { link.send({ t: 'mb-put-err', id, error: 'too many at once' }); return; }
-    const blob = Buffer.from(typeof m.blob === 'string' ? m.blob : '', 'base64');
-    const r = !FP_RE.test(m.to) ? { ok: false, error: 'bad recipient' } : blob.length > MB_MAX_BLOB ? { ok: false, error: 'too large' }
-      : openMailboxStore().deposit(m.to, { id, blob }, Date.now());
-    if (r.ok) { saveMailbox(); link.send({ t: 'mb-put-ok', id }); } else link.send({ t: 'mb-put-err', id, error: r.error });
-  },
-  'mb-put-ok'(link, c, m) {
-    const d = link.deposits && link.deposits.get(m.id);
-    if (!d) return;
-    link.deposits.delete(m.id);
-    if (d.m.status === 'delivered') return;
-    d.m.status = 'held'; d.m.heldAt = c.nick || c.host; d.m.error = null; save();
-    broadcastUi({ type: 'chat.status', host: d.c.host, id: d.m.id, status: 'held', error: null, heldAt: d.m.heldAt });
-  },
-  'mb-put-err'(link, c, m) {
-    const d = link.deposits && link.deposits.get(m.id);
-    if (d) { link.deposits.delete(m.id); log(`mailbox ${c.nick || c.host} refused mail for ${d.c.nick || d.c.host}: ${cleanStr(m.error, 120)}`); }
-  },
+  'mb-reg-err'(link, c, m) { const mb = state.myMailboxes.find((x) => x.fp === link.peerFp); if (mb) { const why = cleanStr(m.error, 120) || 'refused'; if (mb.ok === false && mb.error === why) return; mb.ok = false; mb.error = why; save(); broadcastState(); } },
+  'mb-put'(link, c, m) { takeDeposit(link, m, !trusted(c)); },
+  'mb-put-ok'(link, c, m) { settleDeposit(link, m, null); },
+  'mb-put-err'(link, c, m) { settleDeposit(link, m, new Error(cleanStr(m.error, 120) || 'refused')); },
   // Oldest first, up to MB_REPLY_BYTES per answer, in frames that fit
   // (a 16 KiB item is some 22 KB of base64, so four of them overflowed one
   // Noise frame and jammed the mailbox for good). "more" on the last frame:
@@ -1818,24 +2153,39 @@ function noteSameOnion(c, onion) {
 }
 
 /* ---- share links -------------------------------------------------------- */
-// nodesignal:<host>?port=<p>&fp=<32 hex>&nick=<name>
+/* nodesignal:<host>?port=<p>&fp=<32 hex>&nick=<name>
+   1.5 adds, for an operator with a relay: pk (the raw public key, base64url;
+   it must hash to fp) and rh, rp, rf, rv (the relay's host, port, key, and 2
+   when it takes unidentified deposits). With those a first message can be
+   sealed and left at the relay while the operator is offline. An operator
+   with no address of their own has "mbox:<fp>" as the host, the key such a
+   contact is filed under anyway. */
 function parseContactLink(s) {
   const m = /^nodesignal:(?:\/\/)?([^?#\s]+)\?([^#\s]*)$/.exec(String(s || '').trim());
   if (!m) throw new Error('not a NodeSignal contact link');
   const q = new URLSearchParams(m[2]);
   const host = m[1].replace(/^\[|\]$/g, ''), port = Number(q.get('port') || 8788), fp = (q.get('fp') || '').toLowerCase();
   if (!/^[A-Za-z0-9.:-]{1,255}$/.test(host)) throw new Error('the link has no usable address');
-  if (!FP_RE.test(fp)) throw new Error('the link has no valid fingerprint');
+  if (!isFp(fp)) throw new Error('the link has no valid fingerprint');
   if (!(Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('the link has a bad port');
-  return { host, port, fp, nick: cleanStr(q.get('nick') || '', 60) };
+  if (isPlaceholder(host) && host !== 'mbox:' + fp) throw new Error('the link has no usable address');
+  const pk = /^[A-Za-z0-9_-]{43}$/.test(q.get('pk') || '') ? Buffer.from(q.get('pk'), 'base64url') : null;
+  if (pk && noise.fingerprintRaw(pk) !== fp) throw new Error('the key in the link does not match its fingerprint');
+  const relay = cleanMailboxes([{ host: (q.get('rh') || '').replace(/^\[|\]$/g, ''), port: Number(q.get('rp')), fp: (q.get('rf') || '').toLowerCase(), v: Number(q.get('rv')) }])[0] || null;
+  if (isPlaceholder(host) && !(pk && relay)) throw new Error('the link names neither an address nor a relay');
+  return { host, port, fp, nick: cleanStr(q.get('nick') || '', 60), pub: pk ? pk.toString('base64') : null, relay };
 }
 // What an identity backup holds: backup.buildPayload (the CLI uses it too).
 const backupPayload = () => backup.buildPayload(state, feedStore.toJSON(), { nick: CFG.nick });
 function shareLink() {
-  const reach = myReach();
-  if (!reach) return null;
-  const q = new URLSearchParams({ port: String(reach.port), fp: myIdentity.fp, nick: CFG.nick });
-  return `nodesignal:${reach.host}?${q}`;
+  const reach = myReach(), mb = state.myMailboxes.find((x) => x.ok);
+  if (!reach && !mb) return null;
+  const q = new URLSearchParams(reach ? { port: String(reach.port), fp: myIdentity.fp, nick: CFG.nick } : { fp: myIdentity.fp, nick: CFG.nick });
+  if (mb) {
+    const r = mbPublic(mb);
+    for (const [k, v] of [['pk', myIdentity.pubRaw.toString('base64url')], ['rh', r.host], ['rp', r.port], ['rf', r.fp], ['rv', r.v]]) if (v) q.set(k, String(v));
+  }
+  return `nodesignal:${reach ? reach.host : 'mbox:' + myIdentity.fp}?${q}`;
 }
 
 /* ---- delivery: send now, or hold and retry ------------------------------ */
@@ -1844,6 +2194,7 @@ const GIVE_UP_MS = { established: 7 * 864e5, unknown: 864e5 };
 // "held" = waiting at the recipient's mailbox; direct delivery is still tried.
 const deliverable = (m) => m.from === 'me' && (m.status === 'sending' || m.status === 'pending' || m.status === 'held');
 function flushPending(c, link) {
+  if (link.closed || c.gone || link.peerFp !== c.peerFp) return;             // only ever to the key pinned now
   for (const m of c.msgs) {
     if (!deliverable(m) || link.unacked.has(m.id)) continue;
     const text = textOf(m);
@@ -1880,40 +2231,42 @@ function sendToPeer(c, text) {
   outText.set(rec.id, text);
   storeText(rec, text);
   pushMsg(c, rec);
-  broadcastUi({ type: 'chat.recv', host: c.host, msg: publicMsg(rec) });
+  // shown to whoever typed it, even while the history is locked
+  broadcastUi({ type: 'chat.recv', host: c.host, msg: Object.assign(publicMsg(rec), { text, locked: false, lockKind: null }) });
   const l = links.get(c.host);
   if (l && !l.closed) { flushPending(c, l); l.touch(); }
   else connectTo(c, 'send');
 }
 
-/* ---- dialling ------------------------------------------------------------
-   Standard Noise first. A v1.2 daemon answers our 32-byte msg1 by hanging up,
-   so if the line drops before msg2 and we have never spoken v3 to this
-   contact, try the old handshake once. Remembered per contact. */
+/* ---- dialling ------------------------------------------------------------ */
 const dialing = new Set();
 const lastDial = new Map();
+// Every address worth a try, in order, each with the port: the one that is
+// filed, then the one its own hello named (for an onion the other way round,
+// since the onion forwards the port its daemon knows).
+function dialPlan(c) {
+  const port = c.port || CFG.peerPort, own = c.helloPort && c.helloPort !== port ? c.helloPort : null, out = [];
+  for (const host of dialTargets(c)) {
+    const ports = !own ? [port] : host === c.onion && host !== c.host ? [own, port] : [port, own];
+    for (const p of ports) out.push({ host, port: p, claimed: host !== c.host || !chosen(c) });
+  }
+  return out;
+}
 function connectTo(c, why) {
   if (links.has(c.host) || dialing.has(c.host)) return;
   const port = c.port || CFG.peerPort;
   // its address first, then its onion (see dialTargets)
-  const targets = dialTargets(c);
+  const targets = dialPlan(c);
   dialing.add(c.host); lastDial.set(c.host, Date.now());
   let i = 0;
   const next = (lastErr) => {
-    if (i >= targets.length) return done(lastErr || new Error('no address to call: it reached us through Tor or a mailbox, and answers go back that way'));
-    const host = targets[i++];
-    const first = c.proto === 2 ? 2 : 3;
-    attemptDial(c, host, port, first, (err, link) => {
-      if (err && err.beforeMsg2 && first === 3 && c.proto !== 3)
-        return attemptDial(c, host, port, 2, (err2, link2) => after(err2 ? err : null, link2));
-      after(err, link);
-    });
-    function after(err, link) { if (link || err.self || err.mismatch) return done(err, link); next(err); }
+    if (i >= targets.length) return done(lastErr || new Error('no address to call: it reached us through Tor or a relay, and answers go back that way'));
+    attemptDial(c, targets[i++], (err, link) => (link || err.self || err.mismatch || c.gone ? done(err, link) : next(lastErr || err)));
   };
   next(null);
   function done(err, link) {
     dialing.delete(c.host);
-    if (link) return;
+    if (link || c.gone) return;
     linkTasks.delete(c.host);
     const reason = err.code === 'ECONNREFUSED' ? `refused: nothing listening on ${c.host}:${port}` : (err.message || String(err));
     // Retrying cannot help: the address leads back to this daemon.
@@ -1936,101 +2289,218 @@ function connectTo(c, why) {
     broadcastUi({ type: 'contact', contact: uiContact(c) });
   }
 }
-function attemptDial(c, host, port, proto, cb) {
+/* A Noise handshake with whoever answers at host:port, under the identity
+   given. cb(err, link) once it is complete and before anything is sent: the
+   caller decides by link.peerFp whether that is who it wanted. */
+function dialNoise(host, port, identity, cb, claimed) {
   let hs = null, link = null, settled = false;
   const settle = (err, l) => { if (settled) return; settled = true; clearTimeout(timer); cb(err, l); };
-  // an onion circuit can take half a minute to build
-  const timer = setTimeout(() => { sock && sock.destroy(); settle(new Error(`timeout: is nodesignald running and reachable on ${host}:${port}?`)); }, validOnion(host) ? 45000 : 9000);
+  const timer = setTimeout(() => { sock && sock.destroy(); settle(new Error(`timeout: is nodesignald running and reachable on ${host}:${port}?`)); }, dialTimeout(host, claimed));
   const sock = dial(host, port, (s) => {
     s.setNoDelay(true);
     frameStream(s, (frame) => {
       if (link) return link.onFrame(frame);
-      let res, session;
-      if (proto === 3) { res = noise.v3.initFinish(hs, frame); session = res.session; }
-      else { res = noise.legacy.initFinish(hs, frame); session = noise.legacy.makeSession(res.tx, res.rx); }
+      const res = noise.v3.initFinish(hs, frame);
       if (res.peerFp === myIdentity.fp) {
         s.destroy();
         const e = new Error(SELF_ERROR); e.self = true; return settle(e);
       }
-      // A second address (an onion or address someone named for it) that
-      // answers with another key was never its address: forget it, and
-      // raise no key-change alarm.
-      if (host !== c.host && c.peerFp && res.peerFp !== c.peerFp) {
-        s.destroy();
-        if (c.onion === host || c.addr === host) {
-          if (c.onion === host) delete c.onion; else delete c.addr;
-          save(); log(`${c.nick || c.host}: ${host}, named for it, answered with another key; forgotten`);
-        }
-        return settle(new Error(`${host} answered with a different key than ${c.nick || c.host} has`));
-      }
-      if (!tofuCheck(c, res.peerFp)) {
-        s.destroy();
-        const e = new Error('identity mismatch: this address presented a different key than the one pinned. Review it in the console.');
-        e.mismatch = true; return settle(e);
-      }
-      sendFrame(s, res.msg3);
-      tofuRecord(c, res.peerFp);
-      c.proto = proto;
-      const pub = pubRawB64(res.peerPub);
-      if (pub) c.peerPub = pub;
-      if (validOnion(host)) noteSameOnion(c, host);
-      link = openLink(s, { initiator: true, addr: c.host, peerFp: res.peerFp, proto, session });
-      link.peerPub = pub;
-      bindLink(link, c);
-      link.send(helloPayload()); link.helloSent = true;
-      flushPending(c, link); link.touch();
+      link = openLink(s, { initiator: true, addr: host, peerFp: res.peerFp, session: res.session });
+      link.peerPub = pubRawB64(res.peerPub); link.msg3 = res.msg3;
       settle(null, link);
     });
-    s.once('close', () => { if (!link) { const e = new Error(`connection closed during the handshake with ${host}:${port}`); e.beforeMsg2 = true; settle(e); } });
-    hs = proto === 3 ? noise.v3.initStart(myIdentity) : noise.legacy.initStart(myIdentity);
+    s.once('close', () => { if (!link) settle(new Error(`connection closed during the handshake with ${host}:${port}`)); });
+    hs = noise.v3.initStart(identity);
     sendFrame(s, hs.msg1);
-  }, (e) => settle(e));
+  }, (e) => settle(e), claimed);
+}
+function attemptDial(c, { host, port, claimed }, cb) {
+  dialNoise(host, port, myIdentity, (err, link) => {
+    if (err) return cb(err);
+    const hangUp = (msg, flags) => { link.closed = true; link.sock.destroy(); cb(Object.assign(new Error(msg), flags)); };
+    if (c.gone) return hangUp('the contact was removed');
+    // A second address (an onion or address someone named for it) that
+    // answers with another key was never its address: forget it, and
+    // raise no key-change alarm.
+    if (host !== c.host && c.peerFp && link.peerFp !== c.peerFp) {
+      if (c.onion === host || c.addr === host) {
+        if (c.onion === host) delete c.onion; else delete c.addr;
+        save(); log(`${c.nick || c.host}: ${host}, named for it, answered with another key; forgotten`);
+      }
+      return hangUp(`${host} answered with a different key than ${c.nick || c.host} has`);
+    }
+    if (!tofuCheck(c, link.peerFp)) return hangUp('identity mismatch: this address presented a different key than the one pinned. Review it in the console.', { mismatch: true });
+    link.finish();
+    tofuRecord(c, link.peerFp);
+    if (link.peerPub) c.peerPub = link.peerPub;
+    if (validOnion(host)) noteSameOnion(c, host);
+    if (host === c.host && c.port !== port) { c.port = port; save(); }        // the port that answered
+    link.addr = c.host;
+    bindLink(link, c);
+    link.send(helloPayload()); link.helloSent = true;
+    flushPending(c, link); link.touch();
+    cb(null, link);
+  }, claimed);
+}
+
+/* ---- peers found through Bitcoin -----------------------------------------
+   Bitcoin finds the operators: a node peer whose user agent carries the
+   nodesignal comment says that a daemon like this one runs beside it. With
+   "autolink" on we call that daemon, check that one answers, and hang up.
+   The map then shows which peers can really be written to, and the key that
+   answered is pinned before the first message instead of during it.
+
+   It is a call, not a message: the hello carries "probe", so the other side
+   files no contact either. They do learn our nick, our key, and that it runs
+   at the address the call comes from; so by default this is on only while
+   our own node advertises NodeSignal, which says the same in public.
+
+   Nothing here is written to disk. Peers are called at their own address
+   only (or the onion in their user agent), a few at a time, again after an
+   hour or so, and with growing pauses when nobody answers. */
+const found = new Map();                     // "host|port" -> what we know
+const FOUND_ACTIVE = 3, FOUND_MAX = 512;
+const autolinkOn = () => setting('autolink', !!(rpc.ok && rpc.self && rpc.self.advertising)) === true;
+// Where a node peer's daemon should answer, or null: inbound Tor peers show as
+// 127.0.0.1 and I2P is not supported. The port is the peer's choice, so
+// nothing below 1024: this must not become a way to make us knock elsewhere.
+function foundTarget(p) {
+  const ns = p.nodesignal, host = ns && ns.onion ? ns.onion : normIp(hostOfAddr(p.addr)), port = ns ? ns.port : 8788;
+  if (!host || isLoopback(host) || /\.i2p$/i.test(host) || !peerHostOk(host) || port < 1024) return null;
+  return { host, port, key: host + '|' + port };
+}
+const foundFor = (p) => { const t = foundTarget(p); return (t && found.get(t.key)) || null; };
+const uiFound = (f) => ({ state: f.state, fp: f.fp || null, nick: f.nick || '', relay: !!f.relay, at: f.at || null, error: f.error || null });
+function foundTick() {
+  const now = Date.now(), here = new Set();
+  if (!rpc.ok) return;
+  const on = autolinkOn();
+  for (const p of rpc.peers) {
+    const t = foundTarget(p);
+    if (!t) continue;
+    here.add(t.key);
+    if (!on || !p.nodesignal || state.contacts[t.host]) continue;            // a contact has its own check-ins
+    if ([...found.values()].filter((f) => f.busy).length >= FOUND_ACTIVE) continue;
+    let f = found.get(t.key);
+    if (!f) { if (found.size >= FOUND_MAX) continue; f = { host: t.host, port: t.port, state: 'trying', tries: 0, next: 0 }; found.set(t.key, f); }
+    if (!f.busy && f.next <= now) callFound(f);
+  }
+  for (const [k, f] of found) if (!here.has(k) && !f.busy) found.delete(k);   // it left our node
+}
+function foundResult(f, change) {
+  const was = JSON.stringify(uiFound(f)); Object.assign(f, change);
+  if (JSON.stringify(uiFound(f)) !== was) broadcastNode();
+}
+function callFound(f) {
+  f.busy = true;
+  const again = (ms) => { f.next = Date.now() + ms * (0.8 + Math.random() * 0.4) * CFG.retryScale; };
+  const failed = (msg) => {
+    if (!f.busy) return;
+    f.busy = false; f.tries++; again([120e3, 600e3, 3600e3, 6 * 3600e3][Math.min(3, f.tries - 1)]);
+    foundResult(f, { state: 'failed', error: msg, at: Date.now() });
+  };
+  dialNoise(f.host, f.port, myIdentity, (err, link) => {
+    if (err) return failed(err.code === 'ECONNREFUSED' ? 'refused: nothing listening there' : err.message);
+    link.call = f;
+    link.sock.once('close', () => failed('it hung up without a hello'));
+    link.onFound = () => { f.busy = false; f.tries = 0; again(3600e3); };
+    // someone we know already (it wrote to us through Tor, say): an ordinary link
+    const known = contactByKey(link.peerFp);
+    if (known) { if (link.peerPub) known.peerPub = link.peerPub; bindLink(link, known); }
+    link.send(Object.assign(helloPayload(), known ? {} : { probe: true })); link.helloSent = true;
+    if (known) flushPending(known, link);
+    link.touch();
+  });
+}
+// The hello of such a call, on either side.
+function onFoundHello(link, m) {
+  link.peerHello = true;
+  const nick = cleanStr(m.nick, 60), what = { state: 'up', fp: link.peerFp, pub: link.peerPub, nick, relay: m.mbox === true, error: null, at: Date.now() };
+  if (link.call) {
+    const first = link.call.state !== 'up';
+    link.onFound(); foundResult(link.call, what);
+    if (first) log(`node peer ${link.call.host} runs NodeSignal${nick ? ` (${nick})` : ''} [${link.peerFp.slice(0, 12)}...]`);
+    return;
+  }
+  // They called us. Noted only if that address is one of our node's peers.
+  if (!link.helloSent) { link.send(helloPayload()); link.helloSent = true; }
+  const port = Number(m.peerPort), p = rpc.ok && !isLoopback(link.addr) ? rpc.peers.find((x) => normIp(hostOfAddr(x.addr)) === link.addr && foundTarget(x)) : null;
+  if (!p || !(Number.isInteger(port) && port > 0 && port < 65536)) return;
+  const t = foundTarget(p);
+  let f = found.get(t.key);
+  if (!f) { if (found.size >= FOUND_MAX) return; f = { host: t.host, port: t.port, state: 'trying', tries: 0, next: 0 }; found.set(t.key, f); }
+  if (f.state === 'up' && f.fp !== link.peerFp && Date.now() - f.at < 600e3) return;       // two daemons behind one address: keep the first
+  foundResult(f, what);
+}
+// The operator writes to a peer we have called. If that key already has a
+// conversation under a placeholder (it wrote to us through Tor), that one
+// moves to this address; otherwise the key that answered is pinned now.
+const foundUp = (host) => [...found.values()].find((x) => x.host === host && x.state === 'up' && x.fp);
+function adoptFound(host) {
+  const f = foundUp(host), c = f && contactByKey(f.fp);
+  if (c && isPlaceholder(c.host)) rekeyContact(c, host);
+}
+function pinFound(c) {
+  const f = c.peerFp ? null : foundUp(c.host);
+  if (!f) return;
+  c.peerFp = f.fp; c.pinnedBy = 'found'; c.port = f.port;
+  if (f.pub) c.peerPub = f.pub;
+  if (!c.nick && f.nick) c.nick = f.nick;
 }
 
 /* ---- inbound (responder) -------------------------------------------------- */
-function serveSecure(sock, addr) {
-  let hs = null, proto = 0, link = null;
+function serveSecure(sock, addr, onProven) {
+  let hs = null, link = null;
   frameStream(sock, (frame) => {
     if (link) return link.onFrame(frame);
     if (!hs) {
-      // The first frame tells the version: 32 bytes = standard Noise (v3),
-      // 44 bytes = the v1.2 handshake (kept for one release).
-      if (frame.length === 32) { proto = 3; hs = noise.v3.respond(myIdentity, frame); }
-      else if (frame.length === 44) { proto = 2; hs = noise.legacy.respond(myIdentity, frame); }
-      else { sock.destroy(); return; }
+      if (frame.length !== 32) { sock.destroy(); return; }          // msg1 of Noise XX is one bare key
+      hs = noise.v3.respond(myIdentity, frame);
       sendFrame(sock, hs.msg2);
       return;
     }
-    const res = proto === 3 ? hs.finish(frame) : hs._finish(frame);
-    const session = proto === 3 ? res.session : noise.legacy.makeSession(res.tx, res.rx);
+    const res = hs.finish(frame);
     if (res.peerFp === myIdentity.fp) { sock.destroy(); return; }   // ourselves
+    onProven();
     const c = contactFor(addr, res.peerFp);
-    if (c && !tofuCheck(c, res.peerFp)) { sock.destroy(); return; }
-    link = openLink(sock, { initiator: false, addr, peerFp: res.peerFp, proto, session });
+    link = openLink(sock, { initiator: false, addr, peerFp: res.peerFp, session: res.session });
     link.peerPub = pubRawB64(res.peerPub);
-    if (c) {
-      tofuRecord(c, res.peerFp);
-      if ((proto === 3 && c.proto !== 3) || (link.peerPub && c.peerPub !== link.peerPub)) { if (proto === 3) c.proto = 3; if (link.peerPub) c.peerPub = link.peerPub; save(); }
+    if (c && c.peerFp === res.peerFp) {
+      if (link.peerPub && c.peerPub !== link.peerPub) { c.peerPub = link.peerPub; save(); }
       bindLink(link, c);
-    }
+    } else if (c) link.claims = c;           // settled when it says who it is (claimAddress)
   });
 }
 
 let peerActive = 0;
+const activeBySource = new Map();            // sourceBlock -> open connections
+// One source may hold an eighth of the slots, and everyone who comes through
+// Tor together (all of them are 127.0.0.1) three quarters, so neither can
+// keep the others out.
+const slotShare = (host) => Math.max(4, Math.floor(isLoopback(host) ? MAX_CONNS * 0.75 : MAX_CONNS / 8));
+const HANDSHAKE_MS = Number(arg('handshake-ms', 20000));   // from accept to a proven key (the option is for tests)
 function onPeerSocket(sock) {
-  const host = normIp(sock.remoteAddress);
+  const host = normIp(sock.remoteAddress), src = sourceBlock(host);
   // --- DDoS / disk-exhaustion defenses -----------------------------------
-  //   1. hard cap on concurrent inbound connections
+  //   1. hard cap on concurrent inbound connections, and a share per source
   //   2. per-source-block (IPv4 /32, IPv6 /64) rate limit on new connections
-  //   3. NO persisted state until a handshake AND a hello prove a real peer
-  if (peerActive >= MAX_CONNS) { sock.destroy(); return; }
+  //   3. a deadline for the whole handshake: a byte now and then does not
+  //      keep a slot
+  //   4. NO persisted state until a handshake AND a hello prove a real peer
+  const mine = activeBySource.get(src) || 0;
+  if (peerActive >= MAX_CONNS || mine >= slotShare(host)) { sock.destroy(); return; }
   if (!rateOk(host)) { sock.destroy(); return; }
-  peerActive++;
-  sock.once('close', () => { peerActive--; });
+  peerActive++; activeBySource.set(src, mine + 1);
+  const deadline = setTimeout(() => sock.destroy(), HANDSHAKE_MS);
+  sock.once('close', () => {
+    clearTimeout(deadline); peerActive--;
+    const n = activeBySource.get(src) - 1;
+    if (n > 0) activeBySource.set(src, n); else activeBySource.delete(src);
+  });
   // Unfinished handshakes and idle sessions must not tie up a slot forever.
   sock.setTimeout(30000, () => sock.destroy());
   sock.on('error', () => { });
-  serveSecure(sock, host);
+  serveSecure(sock, host, () => clearTimeout(deadline));
 }
 const peerServer = net.createServer(onPeerSocket);
 // Bound to the Tailscale address, the peer port would not answer on
@@ -2051,10 +2521,12 @@ function retryTick() {
     if (links.has(c.host) || dialing.has(c.host)) continue;
     let due = false;
     for (const m of c.msgs) {
-      if (!deliverable(m) || m.directGaveUp) continue;
+      if (!deliverable(m)) continue;
+      // A relay throws mail away after a week. Past that, "held" would be untrue.
+      if (m.heldAt && now - (m.heldSince || m.ts) > mailbox.DEFAULTS.ttlMs + 3600e3) { failMsg(c, m, `never collected: ${m.heldAt} keeps mail for ${Math.round(mailbox.DEFAULTS.ttlMs / 864e5)} days`); continue; }
       const limit = c.established ? GIVE_UP_MS.established : GIVE_UP_MS.unknown;
       if (now - m.ts > limit && !m.heldAt) { failMsg(c, m, `gave up after ${Math.round(limit / 864e5)} day(s): ${m.error || 'never reached'}`); continue; }
-      if ((m.nextTry || 0) <= now && textOf(m) != null) due = true;
+      if (!m.directGaveUp && (m.nextTry || 0) <= now && textOf(m) != null) due = true;
     }
     if (due) connectTo(c, 'retry');
   }
@@ -2073,19 +2545,31 @@ function checkinTick() {
 
 /* ------------------------------------------------------------ UI payloads */
 const uiClients = new Set();
-function broadcastUi(o) { const s = JSON.stringify(o); for (const ws of uiClients) { try { ws.send(s); } catch { } } }
-function broadcastState() { for (const ws of uiClients) { try { ws.send(JSON.stringify(fullState())); } catch { } } }
+/* A console that stops reading (a laptop asleep at the far end of a tunnel)
+   must not make us keep everything for it: past UI_MAX_BUFFER waiting, beyond
+   the state it was sent last, it is dropped and asks again when it is back. */
+const UI_MAX_BUFFER = 16 * 1024 * 1024;
+function uiSend(ws, s, whole) {
+  try {
+    if (whole) ws.stateSize = Buffer.byteLength(s);
+    ws.send(s);
+    if (ws.socket.writableLength > UI_MAX_BUFFER + (ws.stateSize || 0)) { uiClients.delete(ws); ws.terminate(); }
+  } catch { }
+}
+function broadcastUi(o) { if (!uiClients.size) return; const s = JSON.stringify(o); for (const ws of [...uiClients]) uiSend(ws, s); }
+function broadcastState() { if (!uiClients.size) return; const s = JSON.stringify(fullState()); for (const ws of [...uiClients]) uiSend(ws, s, true); }
 function publicMsg(m) {
-  const text = textOf(m), lk = text == null ? lockKind(m) : null;
+  const text = uiText(m), lk = text == null ? lockKind(m) : null;
   return { id: m.id, from: m.from, ts: m.ts, text, locked: !!lk, lockKind: lk, status: m.status || null,
     error: m.error || null, nextTry: m.nextTry || null, attempts: m.attempts || 0, heldAt: m.heldAt || null, viaMailbox: !!m.viaMailbox };
 }
-const uiContact = (c) => ({ host: c.host, port: c.port || CFG.peerPort, nick: c.nick,
+// Without its messages, which the console already has: a hello changes a nick,
+// not up to 200 messages.
+const uiContact = (c, withMsgs) => ({ host: c.host, port: c.port || CFG.peerPort, nick: c.nick,
   unread: c.unread, lastSeen: c.lastSeen, peerInfo: c.peerInfo,
-  established: !!c.established,
+  established: !!c.established, stranger: !chosen(c),
   peerFp: c.peerFp || null,
   pendingFp: c.pendingFp || null,
-  proto: c.proto || null,
   lastAddr: c.lastAddr || null,
   online: !!(c.established && c.lastSeen && (Date.now() - c.lastSeen < 5 * 60 * 1000) && !((c.lastFailAt || 0) > c.lastSeen)),
   // 1.4
@@ -2094,23 +2578,25 @@ const uiContact = (c) => ({ host: c.host, port: c.port || CFG.peerPort, nick: c.
   hidden: !!(c.hidden && !c.msgs.length), pinnedBy: c.pinnedBy || null, nodeProof: c.nodeProof || null,
   servesMailbox: !!c.servesMailbox, hasMailbox: !!(c.mailboxes && c.mailboxes.length), discoverable: !!c.discoverable,
   following: !!(c.signPub && followSet().has(c.signPub)),
-  msgs: c.msgs.slice(-200).map(publicMsg) });
+  msgs: withMsgs ? c.msgs.slice(-200).map(publicMsg) : undefined });
 const fullState = () => ({
   type: 'state',
   daemon: { nick: CFG.nick, ua: UA, peerPort: CFG.peerPort, webPort: CFG.webPort, proto: PROTO, instance: INSTANCE,
     fingerprint: myIdentity.fp, secure: true,
-    vault: { set: vaultOn(), unlocked: unlocked() },
+    vault: { set: vaultOn(), unlocked: unlocked() }, saveError: saveFailed,
+    strangers: Object.values(state.contacts).filter((c) => !chosen(c) && c.msgs.length).length,
     portMapping: CFG.portMapping ? (portmapStatus || { state: 'mapping' }) : null,
     // 1.4
     onion: myOnion, onionMode: CFG.onion, tor: torStatus, reach: myReach(), share: shareLink(),
     signKey: mySign.pub, signId: mySign.id, discoverable: discoverable(), mailbox: mailboxServing(),
+    autolink: { on: autolinkOn(), byDefault: !('autolink' in state.settings) }, torAll: TOR_ALL || !!state.nodeProxy,
     mailboxStats: mbStore ? mbStore.stats() : null,
     myMailboxes: state.myMailboxes.map((mb) => ({ host: mb.host, port: mb.port, fp: mb.fp, ok: !!mb.ok, error: mb.error || null, nick: nameForFp(mb.fp) })),
     sameOnion: !!(myOnion && rpc.ok && rpc.self && Array.isArray(rpc.self.onions) && rpc.self.onions.includes(myOnion)),
     nodeOnions: rpc.ok && rpc.self ? rpc.self.onions || [] : [],
     update: updateInfo },
-  node: rpc.ok ? { self: rpc.self, peers: rpc.peers } : { self: null, peers: [], error: rpc.error, diag: rpcDiag },
-  contacts: Object.values(state.contacts).map(uiContact),
+  node: rpc.ok ? { self: rpc.self, peers: uiPeers() } : { self: null, peers: [], error: rpc.error, diag: rpcDiag },
+  contacts: Object.values(state.contacts).map((c) => uiContact(c, true)),
   feed: feedStore.feed({ limit: 200 }).map(uiPost),
   follows: [...followSet()],
   rooms: feedStore.roomList().filter((r) => r.joined).map(uiRoom),
@@ -2120,17 +2606,30 @@ const fullState = () => ({
 /* ------------------------------------------------------------ auth (optional)
    With --web-token the browser logs in once and gets an HttpOnly session
    cookie, which also authenticates the /ws upgrade. The token is never put in
-   a query string. Programmatic clients may use Authorization: Bearer instead. */
-const sessions = new Map();
+   a query string. Programmatic clients may use Authorization: Bearer instead.
+
+   A browser sends the cookies of "localhost" to every port on it, so any
+   other web server there (another account's, another program's, the far end
+   of another tunnel) is handed this one too as soon as the operator opens it.
+   So the cookie alone opens nothing: each session also has a random path,
+   /s/<path>/, where its console and its /ws live. The cookie is limited to
+   that path, and the path is remembered in localStorage, which is separate
+   per port. */
+const sessions = new Map();                  // cookie value -> { exp, dir }
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTH_ON = !!CFG.webToken;
-function newSession() { const sid = crypto.randomBytes(32).toString('hex'); sessions.set(sid, Date.now() + SESSION_MS); return sid; }
-function validSession(sid) {
-  if (!sid) return false;
-  const exp = sessions.get(sid);
-  if (!exp) return false;
-  if (Date.now() > exp) { sessions.delete(sid); return false; }
-  return true;
+const SESSION_DIR = /^(\/s\/[A-Za-z0-9_-]{22}\/)(ws)?$/;
+function newSession() {
+  const sid = crypto.randomBytes(32).toString('hex'), dir = `/s/${crypto.randomBytes(16).toString('base64url')}/`;
+  if (sessions.size >= 200) sessions.delete(sessions.keys().next().value);   // oldest first
+  sessions.set(sid, { exp: Date.now() + SESSION_MS, dir });
+  return { sid, dir };
+}
+function validSession(sid, dir) {
+  const s = sid && sessions.get(sid);
+  if (!s) return false;
+  if (Date.now() > s.exp) { sessions.delete(sid); return false; }
+  return !!dir && timingSafeEq(dir, s.dir);
 }
 function cookies(req) {
   const out = {};
@@ -2151,26 +2650,37 @@ function reqAuthed(req) {
   if (!AUTH_ON) return true;
   const h = req.headers.authorization || '';
   if (h.startsWith('Bearer ') && timingSafeEq(h.slice(7), CFG.webToken)) return true;
-  return validSession(cookies(req).ns_session);
+  const m = SESSION_DIR.exec(pathOf(req));
+  return !!m && validSession(cookies(req).ns_session, m[1]);
 }
-const LOGIN_PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>NodeSignal: sign in</title><style>
-body{margin:0;height:100vh;display:grid;place-items:center;background:#070a0f;color:#dde7e2;
-font-family:"IBM Plex Mono",ui-monospace,Menlo,monospace}
-form{background:#0e131c;border:1px solid rgba(140,210,180,.2);border-radius:14px;padding:28px 30px;width:320px}
-h1{margin:0 0 4px;font-size:17px}h1 span{color:#f7931a}
-p{margin:0 0 18px;font-size:12px;color:#5d7069;line-height:1.5}
-input{width:100%;box-sizing:border-box;background:#070a0f;border:1px solid rgba(140,210,180,.2);border-radius:9px;
-color:#dde7e2;padding:11px 13px;font:inherit;font-size:13px;outline:none}
-input:focus{border-color:#f7931a}
-button{width:100%;margin-top:12px;background:#f7931a;border:0;border-radius:9px;color:#150d02;padding:11px 0;
-font:inherit;font-weight:600;font-size:13px;cursor:pointer}
-.err{color:#ff453a;font-size:12px;min-height:16px;margin-top:10px}
+const pathOf = (req) => { try { return new URL(req.url, 'http://x').pathname; } catch { return '/'; } };
+const LOGIN_PAGE = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>NodeSignal: sign in</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1012;color:#eceeef;
+font:15px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif}
+form{box-sizing:border-box;width:min(360px,calc(100vw - 32px));padding:28px;background:#15181b;border:1px solid #2b3035;border-radius:14px}
+h1{margin:0 0 6px;font-size:20px}
+p{margin:0 0 20px;font-size:14px;color:#a7adb2}
+code{font:13px ui-monospace,Menlo,Consolas,monospace;color:#ffc98a}
+label{display:block;margin-bottom:6px;font-size:13px;font-weight:600}
+input,button{box-sizing:border-box;width:100%;height:42px;border-radius:9px;font:inherit}
+input{padding:0 12px;background:#0e1012;border:1px solid #3a4046;color:inherit}
+input:focus{outline:2px solid #f7931a;outline-offset:1px}
+button{margin-top:14px;border:0;background:#f7931a;color:#1a1003;font-weight:600;cursor:pointer}
+button:focus-visible{outline:2px solid #eceeef;outline-offset:2px}
+.err{min-height:20px;margin-top:10px;font-size:14px;color:#ff7a70}
 </style></head><body><form method="POST" action="/login">
-<h1><span>◈</span> NodeSignal</h1><p>This daemon requires an access token.</p>
-<input type="password" name="token" placeholder="access token" autofocus autocomplete="current-password">
-<button type="submit">sign in</button><div class="err">__ERR__</div>
-</form></body></html>`;
+<h1>NodeSignal</h1><p>This console needs its access token. On the node, <code>sudo nodesignal web-token</code> shows it.</p>
+<label for="t">Access token</label><input id="t" type="password" name="token" autofocus autocomplete="current-password">
+<button type="submit">Sign in</button><div class="err" role="alert">__ERR__</div>
+</form><script>
+// Signed in already? Then the console is at the path this browser remembers.
+try {
+  const p = localStorage.getItem('ns-session') || '';
+  if (location.hash === '#out') localStorage.removeItem('ns-session');
+  else if (/^\\/s\\/[A-Za-z0-9_-]{22}\\/$/.test(p)) location.replace(p);
+} catch { }
+</script></body></html>`;
 
 /* ------------------------------------------------------------ web app (:8789)
    Plain Node http + the WebSocket server from nodeps.js. No express, no ws,
@@ -2183,6 +2693,7 @@ function healthPayload() {
     version: UA,
     rpcConnected: rpc.ok,
     peerCount: rpc.ok ? rpc.peers.length : 0,
+    nodesignalPeers: rpc.ok ? { advertising: rpc.peers.filter((p) => p.nodesignal).length, answered: rpc.peers.filter((p) => (foundFor(p) || {}).state === 'up').length } : null,
     contacts: Object.keys(state.contacts).length,
     webPort: CFG.webPort,
     peerPort: CFG.peerPort,
@@ -2217,29 +2728,34 @@ const ALLOWED_ORIGINS = new Set([`http://localhost:${CFG.webPort}`, `http://127.
 const hostOk = (req) => ALLOWED_HOSTS.has(String(req.headers.host || '').toLowerCase());
 const originOk = (req) => req.headers.origin === undefined || ALLOWED_ORIGINS.has(String(req.headers.origin).toLowerCase());
 // The console is one self-contained page (its fonts included), so the policy
-// lets it fetch from nothing but this daemon: if a peer's text ever slipped
-// past esc(), the injected code could not load more code or fetch from or
-// post to another server. It could still navigate the page away or use the
-// action token through /ws, so escaping stays the real defence. Inline script
-// stays allowed because the page is one file with onclick handlers.
-const CSP = ["default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", 'font-src data:', 'img-src data:',
+// lets it load nothing else and talk to nothing but this daemon. Its one
+// script runs because it carries a nonce made for that response; there are no
+// inline handlers, so markup that ever slipped past esc() could not run code.
+const CSP = (script) => ["default-src 'none'", `script-src ${script}`, "style-src 'unsafe-inline'", 'font-src data:', 'img-src data:',
   `connect-src 'self' ws://localhost:${CFG.webPort} ws://127.0.0.1:${CFG.webPort}`, "base-uri 'none'", "form-action 'self'",
   "frame-ancestors 'none'"].join('; ');
-const SECURITY_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-  'X-Frame-Options': 'DENY', 'Content-Security-Policy': CSP };
+// (same-origin, not no-referrer: with that a browser sends "Origin: null" with
+// the login form, which originOk() refuses, and nobody could sign in)
+const SECURITY_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY', 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': CSP("'none'") };
 function sendConsole(res, file) {
   // The token goes into the served page only: never a URL, a cookie or a log.
   const meta = `<meta name="ns-action-token" content="${ACTION_TOKEN}">\n<meta name="ns-instance" content="${INSTANCE}">\n`;
+  const nonce = crypto.randomBytes(16).toString('base64');
   let html = fs.readFileSync(file, 'utf8');
   html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (h) => h + '\n' + meta) : meta + html;
-  W.sendHtml(res, html, 200, SECURITY_HEADERS);
+  html = html.replace(/<script>/g, () => `<script nonce="${nonce}">`);
+  W.sendHtml(res, html, 200, Object.assign({}, SECURITY_HEADERS, { 'Content-Security-Policy': CSP(`'nonce-${nonce}'`) }));
+}
+function sendLogin(res, err, status) {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  W.sendHtml(res, LOGIN_PAGE.replace('__ERR__', err).replace('<script>', `<script nonce="${nonce}">`), status,
+    Object.assign({}, SECURITY_HEADERS, { 'Content-Security-Policy': CSP(`'nonce-${nonce}'`) }));
 }
 function redirect(res, to) { res.writeHead(302, { Location: to, 'Content-Length': 0 }); res.end(); }
 
 async function handleRequest(req, res) {
-  let pathname = '/';
-  try { pathname = new URL(req.url, 'http://x').pathname; } catch { }
-  const method = req.method || 'GET';
+  const pathname = pathOf(req), method = req.method || 'GET';
 
   if (!hostOk(req)) {
     W.sendText(res, `NodeSignal only answers as localhost:${CFG.webPort} or 127.0.0.1:${CFG.webPort}.`, 421);
@@ -2252,29 +2768,29 @@ async function handleRequest(req, res) {
 
   if (pathname === '/login') {
     if (!AUTH_ON) return redirect(res, '/');
-    if (method === 'GET') return W.sendHtml(res, LOGIN_PAGE.replace('__ERR__', ''), 200, SECURITY_HEADERS);
+    if (method === 'GET') return sendLogin(res, '', 200);
     if (method === 'POST') {
       const body = await W.readForm(req);
       if (timingSafeEq(body.token || '', CFG.webToken)) {
-        return redirect2(res, '/',
-          `ns_session=${newSession()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_MS / 1000)}`);
+        const s = newSession();
+        return redirect2(res, s.dir, `ns_session=${s.sid}; HttpOnly; SameSite=Strict; Path=${s.dir}; Max-Age=${Math.floor(SESSION_MS / 1000)}`);
       }
-      return W.sendHtml(res, LOGIN_PAGE.replace('__ERR__', 'wrong token'), 401, SECURITY_HEADERS);
+      return sendLogin(res, 'That is not the token.', 401);
     }
   }
-  if (pathname === '/logout' && method === 'POST') {
-    const sid = cookies(req).ns_session;
-    if (sid) sessions.delete(sid);
-    return redirect2(res, '/login', 'ns_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
-  }
-
   // --- everything below requires auth when a token is configured ---
   if (!reqAuthed(req)) {
-    if (wantsHtml(req)) return redirect(res, '/login');
+    // (#out: that session is over, so the login page does not send it back here)
+    if (wantsHtml(req)) return redirect(res, SESSION_DIR.test(pathname) ? '/login#out' : '/login');
     return W.sendJson(res, { error: 'unauthorized' }, 401);
   }
 
-  if (pathname === '/') {
+  const dir = SESSION_DIR.exec(pathname);
+  if (dir && method === 'POST' && !dir[2]) { // sign out
+    sessions.delete(cookies(req).ns_session);
+    return redirect2(res, '/login#out', `ns_session=; HttpOnly; SameSite=Strict; Path=${dir[1]}; Max-Age=0`);
+  }
+  if (pathname === '/' || (dir && !dir[2])) {
     // Prefer the operator console; fall back to the demo build if that is what
     // this machine has (the Windows demo folder ships nodesignal-demo.html).
     for (const name of ['nodesignal.html', 'nodesignal-demo.html']) {
@@ -2304,9 +2820,8 @@ const server = http.createServer(requestListener);
 const wss = new W.WSServer();
 const refuse = (socket, status) => { try { socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { } socket.destroy(); };
 const onUpgrade = (req, socket, head) => {
-  let pathname = '/';
-  try { pathname = new URL(req.url, 'http://x').pathname; } catch { }
-  if (pathname !== '/ws') { socket.destroy(); return; }
+  const pathname = pathOf(req);
+  if (pathname !== '/ws' && !(SESSION_DIR.exec(pathname) || [])[2]) { socket.destroy(); return; }
   if (!hostOk(req)) return refuse(socket, '421 Misdirected Request');
   if (!originOk(req)) return refuse(socket, '403 Forbidden');
   if (!reqAuthed(req)) return refuse(socket, '401 Unauthorized');
@@ -2316,7 +2831,7 @@ server.on('upgrade', onUpgrade);
 
 wss.on('connection', (ws) => {
   uiClients.add(ws);
-  ws.send(JSON.stringify(fullState()));
+  uiSend(ws, JSON.stringify(fullState()), true);
   const reply = (o) => { try { ws.send(JSON.stringify(o)); } catch { } };
   ws.on('message', async (raw) => {
     let m; try { m = JSON.parse(raw.toString()); } catch { return; }
@@ -2332,8 +2847,9 @@ wss.on('connection', (ws) => {
 // An address the operator typed: IPv4, IPv6 (brackets stripped, % for a
 // zone), hostname or .onion; or a contact's tor:/mbox: key from the console.
 function uiHost(v) {
-  const h = normIp(cleanStr(v, 255).replace(/^\[|\]$/g, ''));
-  if (!h || !/^[A-Za-z0-9.:%-]+$/.test(h) || RESERVED_KEYS.has(h)) throw new Error('not a valid address');
+  let h = normIp(cleanStr(v, 255).replace(/^\[|\]$/g, '').replace(/\.$/, ''));
+  if (isOnion(h)) h = h.toLowerCase();
+  if (!(hostShape(h) || PLACEHOLDER.test(h)) || RESERVED_KEYS.has(h)) throw new Error('not a valid address');
   return h;
 }
 const uiPort = (v, d) => { const n = Number(v); return Number.isInteger(n) && n > 0 && n < 65536 ? n : d; };
@@ -2358,34 +2874,41 @@ async function handleUi(m, reply) {
     case 'contact.add': {
       // From a contact link, the address, port, key and nick all come from it.
       const lk = typeof m.link === 'string' && m.link.trim() ? parseContactLink(m.link) : null;
-      const host = uiHost(lk ? lk.host : m.host);
+      let host = uiHost(lk ? lk.host : m.host);
       const fp = lk ? lk.fp : (typeof m.fp === 'string' && m.fp ? m.fp.toLowerCase() : null);
-      if (fp && !FP_RE.test(fp)) throw new Error('that fingerprint is not 32 hex characters');
+      if (fp && !isFp(fp)) throw new Error('that fingerprint is not 32 hex characters');
+      if (lk && isPlaceholder(host)) host = (contactByKey(fp) || { host }).host;
       const existing = state.contacts[host];
+      if (isPlaceholder(host) && !existing && !lk) throw new Error('not a valid address');
+      if (fp === myIdentity.fp) throw new Error('that is your own link');
       if (fp && existing && existing.peerFp && existing.peerFp !== fp) throw new Error(`${host} is already pinned to a different key; remove it first if this is a new install`);
       // Someone who reached us through Tor (or by mail) under this key: its
       // conversation moves to the address the operator now gives for it.
       const ph = fp && !existing ? Object.values(state.contacts).find((x) => x.peerFp === fp && isPlaceholder(x.host)) : null;
-      if (ph) rekeyContact(ph, host);
+      if (ph) rekeyContact(ph, host); else if (!existing) adoptFound(host);
       const c = contact(host, true);
-      delete c.inbound; delete c.hidden; delete c.auto;      // the operator added it
+      nowChosen(c);                           // the operator added it
       c.port = uiPort(lk ? lk.port : m.port, c.port || CFG.peerPort);
       const nick = lk ? lk.nick : m.nick;
       if (nick != null && nick !== '') c.nick = cleanStr(String(nick), 60);
       // pinned before the first connection: the key came from the operator,
       // not from whoever answers first
       if (fp && !c.peerFp) { c.peerFp = fp; c.pinnedBy = lk ? 'link' : 'typed'; }
+      else if (!fp) pinFound(c);
+      // where to leave a first message when it is offline (sealed to the key in the link)
+      if (lk && lk.pub && c.peerFp === fp && !c.peerPub) c.peerPub = lk.pub;
+      if (lk && lk.relay && !(c.mailboxes || []).length) c.mailboxes = [lk.relay];
       if (validOnion(host)) c.onion = host;
       save(); broadcastUi({ type: 'contact', contact: uiContact(c) });
-      identifyNew(c);                         // P2P identification fires on every add
+      if (!isPlaceholder(c.host)) identifyNew(c);             // P2P identification fires on every add
       return;
     }
     case 'share.get': {
       const link = shareLink();
       let svg = null;
       if (link) { try { svg = qr.toSvg(qr.encode(link, { ecc: 'M' }), { margin: 4 }); } catch (e) { log('qr: ' + e.message); } }
-      reply({ type: 'share', link, svg, fp: myIdentity.fp,
-        why: link ? null : 'No address to share yet. With Tor installed NodeSignal makes its own onion address; or set public-host in the config to an address that reaches this machine.' });
+      reply({ type: 'share', link, svg, fp: myIdentity.fp, relayed: !!link && !myReach(),
+        why: link ? null : 'No address to share yet. With Tor installed NodeSignal makes its own onion address. Or use a contact\'s relay, or set public-host in the config to an address that reaches this machine.' });
       return;
     }
     case 'post.create': { const e = createPost(typeof m.text === 'string' ? m.text : ''); reply({ type: 'posted', id: e.id }); return; }
@@ -2471,10 +2994,11 @@ async function handleUi(m, reply) {
     case 'intro.dismiss': { delete state.introductions[String(m.fp || '')]; save(); broadcastState(); return; }
     case 'settings.set': {
       const key = String(m.key || ''), val = m.value === true;
-      if (!['discoverable', 'mailbox'].includes(key)) throw new Error('unknown setting');
+      if (!['discoverable', 'mailbox', 'autolink'].includes(key)) throw new Error('unknown setting');
       state.settings[key] = val; save();
       log(`setting ${key}: ${val ? 'on' : 'off'}`);
       if (key === 'mailbox' && val) openMailboxStore();
+      if (key === 'autolink') { if (!val) for (const [k, f] of found) if (!f.busy) found.delete(k); foundTick(); broadcastState(); return; }
       rehello(); broadcastState();
       return;
     }
@@ -2506,8 +3030,13 @@ async function handleUi(m, reply) {
     }
     case 'contact.remove': {
       const host = uiHost(m.host);
-      if (state.contacts[host]) { delete state.contacts[host]; save(); log('contact removed: ' + host); }
-      broadcastUi({ type: 'contact.removed', host });
+      if (dropContact(host)) log('contact removed: ' + host); else broadcastUi({ type: 'contact.removed', host });
+      return;
+    }
+    case 'strangers.clear': {                // everyone who wrote and was never answered
+      let n = 0;
+      for (const c of Object.values(state.contacts)) if (c.inbound) { dropContact(c.host); n++; }
+      log(`${n} unanswered stranger(s) removed`); broadcastState();
       return;
     }
     case 'contact.acceptKey': {
@@ -2518,9 +3047,13 @@ async function handleUi(m, reply) {
       if (!c || !c.pendingFp || c.pendingFp.got !== m.fp) throw new Error('no matching key change to accept');
       c.prevFps = (c.prevFps || []).concat({ fp: c.peerFp, replacedAt: Date.now() }).slice(-5);
       c.peerFp = c.pendingFp.got; delete c.pendingFp;
+      // whoever holds the old key gets nothing more over a link still open
+      const old = links.get(c.host);
+      if (old) { links.delete(c.host); old.closed = true; old.sock.destroy(); }
+      delete c.helloPort; delete c.addr;
       // what belonged to the old key (its public key for sealed mail, its
-      // signing key) is learned again from the new one's hello
-      delete c.peerPub; delete c.signPub; delete c.skp;
+      // signing key, its relay) is learned again from the new one's hello
+      delete c.peerPub; delete c.signPub; delete c.skp; delete c.mailboxes;
       save();
       log(`new identity accepted for ${c.host}: ${c.peerFp.slice(0, 16)}...`);
       broadcastUi({ type: 'contact', contact: uiContact(c) });
@@ -2536,11 +3069,16 @@ async function handleUi(m, reply) {
     case 'chat.send': {
       const host = uiHost(m.host);
       const isNew = !state.contacts[host];
-      const c = contact(host, true);
-      delete c.inbound; delete c.auto;        // the operator wrote to it
-      c.port = uiPort(m.port, c.port || CFG.peerPort);
       const text = typeof m.text === 'string' ? m.text.replace(/\r\n?/g, '\n').trim().slice(0, 4000) : '';
       if (!text) return;
+      if (isNew && isPlaceholder(host)) throw new Error('that contact is gone');
+      if (isNew) adoptFound(host);
+      const c = contact(host, true);
+      nowChosen(c);                           // the operator wrote to it
+      c.port = uiPort(m.port, c.port || CFG.peerPort);
+      if (isNew) { if (validOnion(host)) c.onion = host; pinFound(c); }
+      // the contact first, so the console has a conversation to file the message in
+      broadcastUi({ type: 'contact', contact: uiContact(c) });
       sendToPeer(c, text);
       if (isNew) identifyNew(c);              // messaging a node peer makes it a contact
       return;
@@ -2563,10 +3101,10 @@ async function handleUi(m, reply) {
       return;
     }
     case 'peers.refresh': await pollRpc(); reply(fullState()); return;
-    case 'vault.set': await vaultSet(String(m.passphrase || '')); reply({ type: 'vault', ok: true, op: 'set' }); broadcastState(); retryTick(); return;
-    case 'vault.unlock': await vaultUnlock(String(m.passphrase || '')); reply({ type: 'vault', ok: true, op: 'unlock' }); broadcastState(); retryTick(); return;
+    case 'vault.set': await vaultOp(() => vaultSet(String(m.passphrase || ''))); reply({ type: 'vault', ok: true, op: 'set' }); broadcastState(); retryTick(); return;
+    case 'vault.unlock': await vaultOp(() => vaultUnlock(String(m.passphrase || ''))); reply({ type: 'vault', ok: true, op: 'unlock' }); broadcastState(); retryTick(); return;
     case 'vault.lock': vaultLock(); broadcastState(); return;
-    case 'vault.change': await vaultChange(String(m.old || ''), String(m.passphrase || '')); reply({ type: 'vault', ok: true, op: 'change' }); return;
+    case 'vault.change': await vaultOp(() => vaultChange(String(m.old || ''), String(m.passphrase || ''))); reply({ type: 'vault', ok: true, op: 'change' }); return;
   }
 }
 
@@ -2606,7 +3144,7 @@ function startOnion() {
       const changed = myOnion !== onion;
       myOnion = onion; lastDown = '';
       torStatus = { state: 'up', onion, via: endpoint ? (endpoint.path || `${endpoint.host}:${endpoint.port}`) : null };
-      if (changed) { log(`onion service : ${onion} (peers reach this daemon through Tor; no port forwarding)`); rehello(); }
+      if (changed) { log(`onion service : ${onion} (peers reach this daemon through Tor; no port forwarding)`); rehello(); setTimeout(refreshMemberships, 5000 * CFG.retryScale); }
       broadcastState();
     },
     onDown: (err) => {
@@ -2649,7 +3187,7 @@ function installAsset() {
 // Through Tor's SOCKS port when Tor runs here, so GitHub sees a Tor exit, not
 // this machine.
 function updateConnect() {
-  if (!myOnion) return undefined;
+  if (!myOnion && !TOR_ALL && !state.nodeProxy) return undefined;
   return (host, port) => new Promise((resolve, reject) => socks5Connect(host, port, resolve, reject));
 }
 async function checkForUpdate(manual) {
@@ -2767,6 +3305,7 @@ if (peerLoopback) {
 }
 peerServer.listen(CFG.peerPort, PEER_BIND, () => {
   server.listen(CFG.webPort, WEB_BIND, () => {
+    booted = true;
     console.log('');
     console.log('  NodeSignal daemon ' + UA);
     console.log('  ----------------------------------------------------------');
@@ -2786,7 +3325,7 @@ peerServer.listen(CFG.peerPort, PEER_BIND, () => {
     else log(`peer bind      : ${CFG.bind} (explicit)`);
     log(`web front door : loopback only, Host + Origin checked, per-launch action token`);
     log(`identity fp    : ${myIdentity.fp}  (peers pin this on first contact)`);
-    log(`handshake      : ${noise.PROTOCOL_NAME} (also answers v1.2 peers)`);
+    log(`handshake      : ${noise.PROTOCOL_NAME}`);
     log(`history        : ${vaultOn() ? 'sealed at rest, locked until you unlock it in the console' : 'stored unencrypted; set a passphrase in the console'}`);
     log(`web auth       : ${AUTH_ON ? 'token required (login page)' : 'open: every account on this machine can use the console'}`);
     log(`onion          : ${CFG.onion === 'auto' ? 'automatic (asks Tor for an onion service when Tor runs here)' : CFG.onion === 'external' ? (myOnion || 'external, onion-address not set') : 'off'}`);
@@ -2809,10 +3348,12 @@ peerServer.listen(CFG.peerPort, PEER_BIND, () => {
     startOnion();
     setTimeout(mailboxTick, 8000); setInterval(mailboxTick, 120000);
     setInterval(() => { feedStore.prune(Date.now()); saveSocial(); }, 6 * 3600e3);
+    setTimeout(refreshMemberships, 60000 * CFG.retryScale); setInterval(refreshMemberships, 3600e3);
     reportUpdateResult();
     startUpdateChecks();
-    pollRpc();
+    pollRpc().finally(() => setTimeout(foundTick, 3000 * CFG.retryScale));
     setInterval(pollRpc, 30000);
+    setInterval(foundTick, Math.max(200, 15000 * CFG.retryScale));
     setInterval(retryTick, Math.max(200, 10000 * CFG.retryScale));
     setInterval(checkinTick, Math.max(5000, Math.min(30000, (CFG.checkinMs || 30000) / 4)));
     setTimeout(retryTick, 1500);

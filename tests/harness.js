@@ -31,6 +31,9 @@ function suite(prefix) {
     for (const k of kids) { console.log(`--- ${k.name} (last 30 lines)\n` + k.log.split('\n').slice(-30).join('\n')); try { process.kill(k.pid, 'SIGKILL'); } catch { } }
     process.exit(1);
   });
+  // An error nobody caught ends the process without running finish(): its
+  // daemons would live on and hold their ports against the next run.
+  process.once('uncaughtException', (e) => { console.log(`\n  CRASHED while running: ${current}`); abort(e); });
   const t = async (name, fn) => {
     current = name;
     try { await fn(); passed++; console.log('  ok   ' + name); }

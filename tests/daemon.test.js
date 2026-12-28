@@ -1,8 +1,6 @@
 // daemon.test.js: real daemons on loopback, driven through their WebSocket API.
 //   node tests/daemon.test.js          (Linux: needs 127.0.0.2 and 127.0.0.3 on loopback)
-// Node 22+ (uses the built-in WebSocket client); skips on older versions.
 'use strict';
-if (typeof WebSocket === 'undefined') { console.log('skip: needs Node 22+ (global WebSocket)'); process.exit(0); }
 const path = require('path'), fs = require('fs'), os = require('os'), net = require('net'), http = require('http');
 const assert = require('assert');
 const { spawn } = require('child_process');
@@ -40,39 +38,8 @@ function health(c) {
 }
 async function up(c) { for (let i = 0; i < 60; i++) { if (await health(c)) return c; await sleep(100); } throw new Error(c.log || 'daemon did not start'); }
 
-/* ---- a tiny UI client ---- */
-// The action token is written into the page the daemon serves, exactly as the
-// console reads it. send() attaches it; sendBare() does not.
-function pageToken(c) {
-  return new Promise((res, rej) => http.get({ host: '127.0.0.1', port: c.web, path: '/' }, (r) => {
-    let d = ''; r.on('data', (x) => (d += x));
-    r.on('end', () => { const m = /name="ns-action-token" content="([^"]+)"/.exec(d); m ? res(m[1]) : rej(new Error('no action token in page')); });
-  }).on('error', rej));
-}
-async function ui(c) {
-  const token = await pageToken(c);
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${c.web}/ws`);
-    const seen = [], waiters = [];
-    ws.onmessage = (e) => {
-      // an event goes to the first waiter that wants it, or into the buffer; never both
-      const m = JSON.parse(e.data);
-      const w = waiters.find((x) => x.pred(m));
-      if (w) { waiters.splice(waiters.indexOf(w), 1); w.res(m); } else seen.push(m);
-    };
-    ws.onerror = () => reject(new Error('ws error'));
-    ws.onopen = () => resolve({
-      send: (o) => ws.send(JSON.stringify(Object.assign({ token }, o))),
-      sendBare: (o) => ws.send(JSON.stringify(o)),
-      wait(pred, ms = 8000) {
-        const hit = seen.find(pred); if (hit) { seen.splice(seen.indexOf(hit), 1); return Promise.resolve(hit); }
-        return new Promise((r, j) => { const w = { pred, res: r }; waiters.push(w); setTimeout(() => { if (waiters.includes(w)) { waiters.splice(waiters.indexOf(w), 1); j(new Error('timed out waiting for a UI event')); } }, ms); });
-      },
-      async state() { seen.length = 0; this.send({ type: 'hello' }); return this.wait((m) => m.type === 'state'); },
-      close: () => ws.close(),
-    });
-  });
-}
+/* ---- the console's WebSocket API: the shared raw client, so this runs on every Node version ---- */
+const { ui } = require('./harness.js');
 const contactOf = (st, host) => st.contacts.find((x) => x.host === host);
 // Send from a UI and return the new message id (from the daemon's echo).
 async function sent(u, host, port, text) {
@@ -87,7 +54,7 @@ async function until(fn, ms = 8000, step = 100) {
   throw new Error('condition not met' + (last instanceof Error ? ': ' + last.message : ''));
 }
 
-/* ---- raw peer clients (legacy v2, misbehaving) ---- */
+/* ---- raw peer clients ---- */
 function frames(sock, on) {
   let buf = Buffer.alloc(0);
   sock.on('data', (d) => { buf = Buffer.concat([buf, d]); while (buf.length >= 4) { const n = buf.readUInt32BE(0); if (buf.length < 4 + n) break; const p = buf.subarray(4, 4 + n); buf = buf.subarray(4 + n); on(p); } });
@@ -95,13 +62,13 @@ function frames(sock, on) {
 const frame = (b) => { const h = Buffer.alloc(4); h.writeUInt32BE(b.length); return Buffer.concat([h, b]); };
 // Raw clients use their own loopback source address, so they never collide with
 // a real daemon's pinned contact (contacts are keyed by source address).
-function legacyClient(host, port, id, onJson, localAddress) {
+function rawClient(host, port, id, onJson, localAddress) {
   return new Promise((resolve, reject) => {
     const s = net.connect({ host, port, localAddress }); let st, session;
     s.on('error', reject);
-    s.on('connect', () => { st = noise.legacy.initStart(id); s.write(frame(st.msg1)); });
+    s.on('connect', () => { st = noise.v3.initStart(id); s.write(frame(st.msg1)); });
     frames(s, (p) => {
-      if (!session) { const r = noise.legacy.initFinish(st, p); s.write(frame(r.msg3)); session = noise.legacy.makeSession(r.tx, r.rx);
+      if (!session) { const r = noise.v3.initFinish(st, p); s.write(frame(r.msg3)); session = r.session;
         resolve({ send: (o) => s.write(frame(session.encrypt(JSON.stringify(o)))), close: () => s.destroy() }); return; }
       onJson(JSON.parse(session.decrypt(p)));
     });
@@ -130,12 +97,14 @@ function legacyClient(host, port, id, onJson, localAddress) {
     // A dials from 127.0.0.1, which a daemon reads as Tor: B files A under its key, not that address
     const sa = await ua.state();
     const a = contactOf(sa, '127.0.0.2'), b = contactOf(await ub.state(), 'tor:' + sa.daemon.fingerprint);
-    assert(a.peerFp && b.peerFp); assert.strictEqual(a.proto, 3); assert(a.established);
+    assert(a.peerFp && b.peerFp); assert(a.established);
   });
 
   await t('reply over an open link: B is unreachable from A, A\'s message rides back on B\'s connection', async () => {
     await sleep(3200);                                                     // let the previous link hang up
-    ua.send({ type: 'contact.add', host: '127.0.0.2', port: 9 });          // A can no longer dial B
+    // A can no longer dial B: it forgets it and keeps only its key and a dead port
+    ua.send({ type: 'contact.remove', host: '127.0.0.2' });
+    ua.send({ type: 'contact.add', host: '127.0.0.2', port: 9, fp: (await ub.state()).daemon.fingerprint });
     const pid = await sent(ua, '127.0.0.2', 9, 'queued for an unreachable peer');
     const p = await status(ua, pid, 'pending');
     assert.match(p.error, /refused|closed|timeout/);
@@ -158,11 +127,11 @@ function legacyClient(host, port, id, onJson, localAddress) {
 
   await t('duplicates are acknowledged but stored once', async () => {
     const st0 = contactOf(await ub.state(), '127.0.0.1').msgs.length;
-    // replay through a legacy client with a fixed id, twice
+    // replay through a raw client with a fixed id, twice
     const id = noise.loadIdentity(noise.newIdentity());
     const acks = [];
-    const cl = await legacyClient('127.0.0.2', 29788, id, (m) => m.t === 'ack' && acks.push(m.id), '127.0.0.11');
-    cl.send({ t: 'hello', proto: 2, nick: 'replayer', peerPort: 1 });
+    const cl = await rawClient('127.0.0.2', 29788, id, (m) => m.t === 'ack' && acks.push(m.id), '127.0.0.11');
+    cl.send({ t: 'hello', proto: 3, nick: 'replayer', peerPort: 1 });
     cl.send({ t: 'msg', id: 'dup-1', ts: Date.now(), text: 'once' });
     cl.send({ t: 'msg', id: 'dup-1', ts: Date.now(), text: 'once' });
     await until(() => acks.length === 2);
@@ -173,34 +142,16 @@ function legacyClient(host, port, id, onJson, localAddress) {
     assert(contactOf(st, '127.0.0.1').msgs.length >= st0);
   });
 
-  await t('v1.2 peers: a legacy client can still deliver to a v3 daemon', async () => {
-    const id = noise.loadIdentity(noise.newIdentity());
-    const acks = [];
-    const cl = await legacyClient('127.0.0.1', 28788, id, (m) => m.t === 'ack' && acks.push(m.id), '127.0.0.12');
-    cl.send({ t: 'hello', proto: 2, nick: 'old-daemon', peerPort: 1 });
-    cl.send({ t: 'msg', id: 'legacy-1', ts: Date.now(), text: 'from v1.2' });
-    await until(() => acks.includes('legacy-1')); cl.close();
-  });
-
-  await t('v1.2 peers: A falls back to the old handshake when a peer hangs up on standard Noise', async () => {
-    const id = noise.loadIdentity(noise.newIdentity());
-    const got = [];
-    const srv = net.createServer((s) => {
-      let hs = null, session = null; s.on('error', () => { });
-      frames(s, (p) => {
-        if (!hs) { try { hs = noise.legacy.respond(id, p); s.write(frame(hs.msg2)); } catch { s.destroy(); } return; }
-        if (!session) { const r = hs._finish(p); session = noise.legacy.makeSession(r.tx, r.rx); return; }
-        const m = JSON.parse(session.decrypt(p)); got.push(m);
-        if (m.t === 'hello') s.write(frame(session.encrypt(JSON.stringify({ t: 'hello', proto: 2, nick: 'old-server', peerPort: 29888 }))));
-        if (m.t === 'msg') s.write(frame(session.encrypt(JSON.stringify({ t: 'ack', id: m.id }))));
-      });
+  await t('the v1.2 handshake (44-byte first message) is refused: nothing is answered or stored', async () => {
+    const before = (await ua.state()).contacts.length;
+    const answered = await new Promise((res) => {
+      const s = net.connect({ host: '127.0.0.1', port: 28788, localAddress: '127.0.0.12' }); let got = 0;
+      s.on('connect', () => s.write(frame(noise.loadIdentity(noise.newIdentity()).pubDer)));
+      s.on('data', (d) => { got += d.length; }); s.on('error', () => { }); s.on('close', () => res(got));
     });
-    await new Promise((r) => srv.listen(29888, '127.0.0.3', r));
-    const oid = await sent(ua, '127.0.0.3', 29888, 'hello old friend');
-    await status(ua, oid, 'delivered', 10000);
-    assert(got.some((m) => m.t === 'msg' && m.text === 'hello old friend'));
-    assert.strictEqual(contactOf(await ua.state(), '127.0.0.3').proto, 2);
-    srv.close();
+    assert.strictEqual(answered, 0);
+    assert.strictEqual((await ua.state()).contacts.length, before);
+    assert(!('legacy' in noise), 'the old handshake is gone from noise.js');
   });
 
   await t('TOFU: a reinstalled peer (new key) is rejected, then accepted deliberately', async () => {
@@ -257,7 +208,7 @@ function legacyClient(host, port, id, onJson, localAddress) {
     await ua.wait((m) => m.type === 'vault' && m.ok, 15000);
     st = await ua.state();
     const texts = contactOf(st, '127.0.0.2').msgs.map((m) => m.text);
-    assert(texts.includes('hello over Noise XX\nsecond line') && texts.includes('sent while you were locked'), JSON.stringify(texts));
+    assert(texts.includes('are you back?') && texts.includes('sent while you were locked'), JSON.stringify(texts));
   });
 
   await t('malformed input never takes the daemon down; strangers leave no state', async () => {
@@ -279,8 +230,8 @@ function legacyClient(host, port, id, onJson, localAddress) {
 
   await t('hostile hello fields are cleaned', async () => {
     const id = noise.loadIdentity(noise.newIdentity());
-    const cl = await legacyClient('127.0.0.2', 29788, id, () => { }, '127.0.0.13');
-    cl.send({ t: 'hello', proto: 2, nick: '<img src=x>\u0000\u001b[31m' + 'x'.repeat(500), peerPort: 'nope',
+    const cl = await rawClient('127.0.0.2', 29788, id, () => { }, '127.0.0.13');
+    cl.send({ t: 'hello', proto: 3, nick: '<img src=x>\u0000\u001b[31m' + 'x'.repeat(500), peerPort: 'nope',
       node: { ua: 'u'.repeat(5000), impl: 42, declared: ['BIP-1', { x: 1 }], height: 'tall', __proto__: { polluted: true } } });
     cl.send({ t: 'msg', id: '../../etc', ts: 'yesterday', text: 'x'.repeat(10000) });
     await sleep(500); cl.close();

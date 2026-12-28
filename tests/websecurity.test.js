@@ -1,10 +1,10 @@
 // websecurity.test.js: the web console's front door. Plain node.
 //   node tests/websecurity.test.js      (Linux: uses 127.0.0.2 to prove loopback-only)
-// Node 22+ for the WebSocket client; the raw-socket checks run everywhere.
 'use strict';
 const path = require('path'), fs = require('fs'), os = require('os'), net = require('net'), http = require('http');
 const assert = require('assert');
 const { spawn } = require('child_process');
+const { wsConnect } = require('./harness.js');
 
 const ROOT = path.join(__dirname, '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-web-'));
@@ -49,16 +49,15 @@ function upgrade({ host = `127.0.0.1:${WEB}`, origin } = {}) {
   });
 }
 const tokenOf = (html) => (/name="ns-action-token" content="([^"]+)"/.exec(html) || [])[1];
-function ws(token) {
-  return new Promise((resolve, reject) => {
-    const w = new WebSocket(`ws://127.0.0.1:${WEB}/ws`); const seen = [];
-    w.onmessage = (e) => seen.push(JSON.parse(e.data)); w.onerror = () => reject(new Error('ws error'));
-    w.onopen = () => resolve({
-      send: (o) => w.send(JSON.stringify(token === undefined ? o : Object.assign({ token }, o))),
-      async next(pred, ms = 5000) { const end = Date.now() + ms; while (Date.now() < end) { const i = seen.findIndex(pred); if (i >= 0) return seen.splice(i, 1)[0]; await sleep(30); } throw new Error('timed out'); },
-      close: () => w.close(),
-    });
-  });
+// The console's socket, by the shared raw client, so this runs on every Node version.
+async function ws(token) {
+  const w = await wsConnect(WEB); const seen = [];
+  w.onFrame = (f) => { if (f.opcode === 0x1) seen.push(JSON.parse(f.payload.toString('utf8'))); };
+  return {
+    send: (o) => w.sendText(JSON.stringify(token === undefined ? o : Object.assign({ token }, o))),
+    async next(pred, ms = 5000) { const end = Date.now() + ms; while (Date.now() < end) { const i = seen.findIndex(pred); if (i >= 0) return seen.splice(i, 1)[0]; await sleep(30); } throw new Error('timed out'); },
+    close: () => w.close(),
+  };
 }
 // Up means our daemon answers /health. A slow CI runner gets 20 s; a daemon
 // that exits instead (a port it cannot bind, a crash) fails at once, with its
@@ -128,57 +127,54 @@ let d;
       'the page names no outside server except the project page');
   });
 
-  if (typeof WebSocket === 'undefined') console.log('  skip WebSocket token checks: needs Node 22+');
-  else {
-    await t('state-changing actions without the token are refused; reads still work', async () => {
-      const bare = await ws(undefined);
-      bare.send({ type: 'hello' });
-      assert((await bare.next((m) => m.type === 'state')).daemon);
-      const ops = [
-        { type: 'contact.add', host: '198.51.100.9', port: 8788 },
-        { type: 'contact.acceptKey', host: '198.51.100.9', fp: 'ab'.repeat(16) },
-        { type: 'contact.dismissKey', host: '198.51.100.9' },
-        { type: 'contact.remove', host: '198.51.100.9' },
-        { type: 'chat.send', host: '198.51.100.9', port: 8788, text: 'x' },
-        { type: 'chat.retry', host: '198.51.100.9' }, { type: 'chat.cancel', host: '198.51.100.9', id: 'x' },
-        { type: 'chat.read', host: '198.51.100.9' }, { type: 'identify', host: '198.51.100.9' },
-        { type: 'vault.set', passphrase: 'correct horse battery' }, { type: 'vault.unlock', passphrase: 'x' },
-        { type: 'vault.lock' }, { type: 'vault.change', old: 'a', passphrase: 'b' }, { type: 'peers.refresh' },
-      ];
-      for (const op of ops) {
-        bare.send(op);
-        const e = await bare.next((m) => m.type === 'error' && m.op === op.type);
-        assert.strictEqual(e.code, 'bad-token', op.type);
-      }
-      bare.send({ type: 'hello' });
-      const st = await bare.next((m) => m.type === 'state');
-      assert.strictEqual(st.contacts.length, 0, 'no contact was created');
-      assert.deepStrictEqual(st.daemon.vault, { set: false, unlocked: false }, 'no vault was created');
-      bare.close();
-    });
-    await t('a wrong token is refused; the page token works', async () => {
-      const wrong = await ws('A'.repeat(43));
-      wrong.send({ type: 'contact.add', host: '198.51.100.9', port: 8788 });
-      assert.strictEqual((await wrong.next((m) => m.type === 'error')).code, 'bad-token');
-      wrong.close();
-      const good = await ws(token);
-      good.send({ type: 'contact.add', host: '198.51.100.9', port: 8788, nick: 'ok' });
-      const c = await good.next((m) => m.type === 'contact');
-      assert.strictEqual(c.contact.host, '198.51.100.9');
-      good.close();
-    });
-    await t('a restart issues a new token and the old one stops working', async () => {
-      const oldInstance = (/name="ns-instance" content="([^"]+)"/.exec((await req({ path: '/' })).body) || [])[1];
-      await stop(d); d = start(); await up();
-      const page = (await req({ path: '/' })).body;
-      assert.notStrictEqual(tokenOf(page), token);
-      assert.notStrictEqual((/name="ns-instance" content="([^"]+)"/.exec(page) || [])[1], oldInstance);
-      const stale = await ws(token);
-      stale.send({ type: 'contact.remove', host: '198.51.100.9' });
-      assert.strictEqual((await stale.next((m) => m.type === 'error')).code, 'bad-token');
-      stale.close();
-    });
-  }
+  await t('state-changing actions without the token are refused; reads still work', async () => {
+    const bare = await ws(undefined);
+    bare.send({ type: 'hello' });
+    assert((await bare.next((m) => m.type === 'state')).daemon);
+    const ops = [
+      { type: 'contact.add', host: '198.51.100.9', port: 8788 },
+      { type: 'contact.acceptKey', host: '198.51.100.9', fp: 'ab'.repeat(16) },
+      { type: 'contact.dismissKey', host: '198.51.100.9' },
+      { type: 'contact.remove', host: '198.51.100.9' },
+      { type: 'chat.send', host: '198.51.100.9', port: 8788, text: 'x' },
+      { type: 'chat.retry', host: '198.51.100.9' }, { type: 'chat.cancel', host: '198.51.100.9', id: 'x' },
+      { type: 'chat.read', host: '198.51.100.9' }, { type: 'identify', host: '198.51.100.9' },
+      { type: 'vault.set', passphrase: 'correct horse battery' }, { type: 'vault.unlock', passphrase: 'x' },
+      { type: 'vault.lock' }, { type: 'vault.change', old: 'a', passphrase: 'b' }, { type: 'peers.refresh' },
+    ];
+    for (const op of ops) {
+      bare.send(op);
+      const e = await bare.next((m) => m.type === 'error' && m.op === op.type);
+      assert.strictEqual(e.code, 'bad-token', op.type);
+    }
+    bare.send({ type: 'hello' });
+    const st = await bare.next((m) => m.type === 'state');
+    assert.strictEqual(st.contacts.length, 0, 'no contact was created');
+    assert.deepStrictEqual(st.daemon.vault, { set: false, unlocked: false }, 'no vault was created');
+    bare.close();
+  });
+  await t('a wrong token is refused; the page token works', async () => {
+    const wrong = await ws('A'.repeat(43));
+    wrong.send({ type: 'contact.add', host: '198.51.100.9', port: 8788 });
+    assert.strictEqual((await wrong.next((m) => m.type === 'error')).code, 'bad-token');
+    wrong.close();
+    const good = await ws(token);
+    good.send({ type: 'contact.add', host: '198.51.100.9', port: 8788, nick: 'ok' });
+    const c = await good.next((m) => m.type === 'contact');
+    assert.strictEqual(c.contact.host, '198.51.100.9');
+    good.close();
+  });
+  await t('a restart issues a new token and the old one stops working', async () => {
+    const oldInstance = (/name="ns-instance" content="([^"]+)"/.exec((await req({ path: '/' })).body) || [])[1];
+    await stop(d); d = start(); await up();
+    const page = (await req({ path: '/' })).body;
+    assert.notStrictEqual(tokenOf(page), token);
+    assert.notStrictEqual((/name="ns-instance" content="([^"]+)"/.exec(page) || [])[1], oldInstance);
+    const stale = await ws(token);
+    stale.send({ type: 'contact.remove', host: '198.51.100.9' });
+    assert.strictEqual((await stale.next((m) => m.type === 'error')).code, 'bad-token');
+    stale.close();
+  });
 
   await stop(d);
   fs.rmSync(TMP, { recursive: true, force: true });

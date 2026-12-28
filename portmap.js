@@ -33,6 +33,7 @@ const cp = require('child_process');
 
 const MAX_BODY = 256 * 1024;   // cap on every HTTP response we read
 const MAX_SSDP = 8 * 1024;     // cap on one SSDP datagram
+const MAX_GATEWAYS = 8;        // SSDP replies, and WAN services in one description, that are tried
 const UA = 'NodeSignal/1.0 UPnP/1.1';
 const SEARCH_TARGETS = [
   'urn:schemas-upnp-org:device:InternetGatewayDevice:1',
@@ -66,6 +67,8 @@ const DEFAULT_TIMING = {
   permanentRenewMs: 20 * 60 * 1000,   // re-check a permanent (lease 0) mapping this often
   backoffMs: [30e3, 60e3, 120e3, 300e3, 600e3],   // retry delays after failures; last repeats
   minRenewMs: 1000,                   // never renew faster than this
+  maxRenewMs: 24 * 3600 * 1000,       // nor wait longer: a NAT-PMP gateway may grant up to 2^32-1 seconds,
+                                      // and setTimeout fires at once for anything over 2^31-1 ms
   stopTimeoutMs: 2500,                // stop() always finishes within this
 };
 
@@ -84,6 +87,12 @@ function later(ms, fn) {
   return t;
 }
 const sleep = (ms) => new Promise((resolve) => later(ms, resolve));
+// Whatever a router (or anything on the LAN posing as one) said, before it
+// goes into the log, an error or the console: one line, no terminal escapes.
+const oneLine = (s, max = 1000) => {
+  const t = String(s).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
+  return t.length > max ? t.slice(0, max) + '...' : t;
+};
 const normIp = (a) => (typeof a === 'string' && a.startsWith('::ffff:') && net.isIPv4(a.slice(7)) ? a.slice(7) : a || null);
 
 function ipv4Octets(ip) { return net.isIPv4(ip) ? ip.split('.').map(Number) : null; }
@@ -98,6 +107,20 @@ function isLocalHost(host) {
   if (net.isIPv4(host)) return isPrivateV4(host);
   if (net.isIPv6(host)) return /^(::1$|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:)/i.test(host);
   return false;
+}
+const isLoopback = (host) => host === '::1' || (net.isIPv4(host) && host.startsWith('127.'));
+// The host of an SSDP reply's LOCATION, when it may be asked for its device
+// description: the sender itself or another local address. Loopback only when
+// the reply came from this machine: otherwise any device on the LAN could
+// have us send a request of its choosing to a service that listens on
+// 127.0.0.1 precisely so that the LAN cannot reach it.
+function locationHost(location, from) {
+  let u;
+  try { u = new URL(location); } catch { return null; }
+  if (u.protocol !== 'http:') return null;
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (isLoopback(host) && !isLoopback(from)) return null;
+  return host === from || isLocalHost(host) ? host : null;
 }
 function natWarning(externalIp) {
   if (!externalIp || !isPrivateV4(externalIp)) return null;
@@ -116,15 +139,42 @@ function decodeXml(s) {
 function escXml(s) {
   return String(s).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 }
+/* The XML comes from whatever answered on the LAN, and it is read on the
+   daemon's only thread, so every step below takes time proportional to its
+   length. A pattern that runs from each opening to the far end of the text
+   ("<!--" over and over with no "-->", "<service " with no ">") is quadratic:
+   256 KB of that froze the daemon for about ten seconds per reply. Hence no
+   "[\s\S]*?" to a closing tag, and attributes that cannot cross a "<". */
 // Drop comments and unwrap CDATA (re-escaped) so the tag regexes below see plain markup.
 function stripXmlNoise(xml) {
-  return xml.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (m, t) => escXml(t));
+  let out = '', at = 0;
+  for (let i = xml.indexOf('<!'); i !== -1; i = xml.indexOf('<!', i)) {
+    const comment = xml.startsWith('<!--', i), cdata = !comment && xml.startsWith('<![CDATA[', i);
+    if (!comment && !cdata) { i += 2; continue; }
+    const from = i + (comment ? 4 : 9), end = xml.indexOf(comment ? '-->' : ']]>', from);
+    if (end === -1) break;                 // never closed: left as it is
+    out += xml.slice(at, i) + (cdata ? escXml(xml.slice(from, end)) : '');
+    at = i = end + 3;
+  }
+  return out + xml.slice(at);
 }
 const NS = '(?:[A-Za-z_][\\w.-]*:)?';   // optional namespace prefix on a tag name
+const ATTRS = '(?:\\s[^<>]*)?';          // attributes: a "<" cannot stand in one
+// The contents of each <name>...</name>, in order, not nested.
+function* elements(xml, name) {
+  const open = new RegExp(`<${NS}${name}${ATTRS}>`, 'g'), close = new RegExp(`</${NS}${name}\\s*>`, 'g');
+  while (open.exec(xml)) {
+    close.lastIndex = open.lastIndex;
+    const c = close.exec(xml);
+    if (!c) return;                        // nothing after this closes either
+    yield xml.slice(open.lastIndex, c.index);
+    open.lastIndex = close.lastIndex;
+  }
+}
 const SAFE_NAME = /^[A-Za-z_][\w.-]*$/;
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 function tagText(xml, name) {
-  const m = new RegExp(`<${NS}${name}(?:\\s[^>]*)?>([^<]*)</${NS}${name}\\s*>`).exec(xml);
+  const m = new RegExp(`<${NS}${name}${ATTRS}>([^<]*)</${NS}${name}\\s*>`).exec(xml);
   return m ? decodeXml(m[1]).trim() : null;
 }
 
@@ -182,16 +232,16 @@ function parseDeviceDescription(xml, location) {
   }
   const urlBase = tagText(doc, 'URLBase') || null;
   const services = [];
-  const re = new RegExp(`<${NS}service(?:\\s[^>]*)?>([\\s\\S]*?)</${NS}service\\s*>`, 'g');
-  for (const m of doc.matchAll(re)) {
-    const serviceType = tagText(m[1], 'serviceType');
-    const ctl = tagText(m[1], 'controlURL');
+  for (const body of elements(doc, 'service')) {
+    const serviceType = tagText(body, 'serviceType');
+    const ctl = tagText(body, 'controlURL');
     if (serviceType) services.push({ serviceType, ctl });
   }
   if (!services.length) throw new Error('malformed device description: no <service> entries');
   const wan = services
     .filter((s) => WAN_SERVICES.includes(s.serviceType))
-    .sort((a, b) => WAN_SERVICES.indexOf(a.serviceType) - WAN_SERVICES.indexOf(b.serviceType));
+    .sort((a, b) => WAN_SERVICES.indexOf(a.serviceType) - WAN_SERVICES.indexOf(b.serviceType))
+    .slice(0, MAX_GATEWAYS);               // each is asked for its external address in turn
   if (!wan.length) {
     const seen = services.slice(0, 4).map((s) => s.serviceType.replace(/^urn:schemas-upnp-org:service:/, '')).join(', ');
     throw new Error(`not an internet gateway: no WANIPConnection/WANPPPConnection service (found ${seen})`);
@@ -234,15 +284,17 @@ function parseSoapResponse(xml, action) {
     const desc = tagText(doc, 'errorDescription') || tagText(doc, 'faultstring') || (n !== null && UPNP_ERRORS[n]) || '';
     return { errorCode: n, errorDescription: desc.slice(0, 200) };
   }
-  const name = action ? `${action}Response` : '[A-Za-z_][\\w.-]*Response';
-  const m = new RegExp(`<${NS}(${name})(?:\\s[^>]*)?>([\\s\\S]*?)</${NS}\\1\\s*>`).exec(doc);
-  if (!m) {
-    if (new RegExp(`<${NS}${name}(?:\\s[^>]*)?/>`).test(doc)) return {};
+  // without an action, the first element whose name ends in "Response"
+  const any = action ? null : new RegExp(`<${NS}([A-Za-z_][\\w.-]*Response)[\\s/>]`).exec(doc);
+  const name = action ? `${action}Response` : any ? any[1] : null;
+  const body = name ? elements(doc, name.replace(/\./g, '\\.')).next().value : undefined;
+  if (body === undefined) {
+    if (name && new RegExp(`<${NS}${name.replace(/\./g, '\\.')}${ATTRS}/>`).test(doc)) return {};
     throw new Error(`malformed SOAP response: no ${action ? action + 'Response' : 'response'} element`);
   }
   const out = {};
-  const child = new RegExp(`<${NS}([A-Za-z_][\\w.-]*)(?:\\s[^>]*?)?(?:/>|>([^<]*)</${NS}\\1\\s*>)`, 'g');
-  for (const c of m[2].matchAll(child)) {
+  const child = new RegExp(`<${NS}([A-Za-z_][\\w.-]*)(?:\\s[^<>]*?)?(?:/>|>([^<]*)</${NS}\\1\\s*>)`, 'g');
+  for (const c of body.matchAll(child)) {
     if (BAD_KEYS.has(c[1])) continue;
     out[c[1]] = c[2] === undefined ? '' : decodeXml(c[2]).trim();
   }
@@ -387,14 +439,12 @@ function ssdpDiscover(o) {
       if (done || buf.length > MAX_SSDP) return;
       const r = parseSsdpResponse(buf.toString('latin1'));
       if (!isIgdReply(r)) return;
-      let host = null;
-      try { const u = new URL(r.location); if (u.protocol === 'http:') host = u.hostname.replace(/^\[|\]$/g, ''); } catch { /* bad URL */ }
-      if (!host || !(host === rinfo.address || isLocalHost(host))) {
+      if (!locationHost(r.location, rinfo.address)) {
         const why = `LOCATION ${String(r.location).slice(0, 60)} from ${rinfo.address} is not a local http address`;
         if (ignored.length < 8 && !ignored.includes(why)) ignored.push(why);
         return;
       }
-      if (!found.has(r.location)) found.set(r.location, { location: r.location, st: r.st, server: r.server, from: rinfo.address });
+      if (!found.has(r.location) && found.size < MAX_GATEWAYS) found.set(r.location, { location: r.location, st: r.st, server: r.server, from: rinfo.address });
       if (!grace) grace = later(Math.min(300, o.timeoutMs), () => finish());
     });
     const mx = Math.max(1, Math.min(3, Math.floor(o.timeoutMs / 1000) - 1));
@@ -704,7 +754,7 @@ function normalize(opts) {
     gateway: opts.gateway || null,
     internalClient: opts.internalClient || null,
     methods: [...methods],
-    log: (m) => { try { userLog(m); } catch { /* a logger must never break mapping */ } },
+    log: (m) => { try { userLog(oneLine(m)); } catch { /* a logger must never break mapping */ } },
   };
 }
 
@@ -714,11 +764,11 @@ async function mapNormalized(o) {
     try {
       return m === 'upnp' ? await upnpMap(o) : await natpmpMap(o);
     } catch (e) {
-      attempts.push({ method: m, message: e.message, code: e.code });
+      attempts.push({ method: m, message: oneLine(e.message), code: e.code });
       o.log(`${m}: ${e.message}`);
     }
   }
-  const err = new Error(`port mapping failed: ${attempts.map((a) => `${METHOD_LABEL[a.method]}: ${a.message}`).join('; ')}`);
+  const err = new Error(oneLine(`port mapping failed: ${attempts.map((a) => `${METHOD_LABEL[a.method]}: ${a.message}`).join('; ')}`));
   err.attempts = attempts;
   if (attempts.some((a) => a.code === 'EPORTCONFLICT')) err.code = 'EPORTCONFLICT';
   throw err;
@@ -760,7 +810,7 @@ function start(opts) {
   };
   const ok = (r, verb) => {
     const renewMs = r.leaseSeconds > 0
-      ? Math.max(timing.minRenewMs, Math.round(r.leaseSeconds * 1000 * timing.renewFraction))
+      ? Math.min(timing.maxRenewMs, Math.max(timing.minRenewMs, Math.round(r.leaseSeconds * 1000 * timing.renewFraction)))
       : timing.permanentRenewMs;
     failures = 0;
     st.lastOk = Date.now();
@@ -854,6 +904,7 @@ module.exports = {
   parseRouteGetDefault,
   parseWindowsRoutePrint,
   parseIpRouteDefault,
+  locationHost,
   MAX_BODY,
   DEFAULT_TIMING,
 };

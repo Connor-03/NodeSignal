@@ -61,9 +61,10 @@ t('store: duplicates once, per-author and per-day caps, never drops our own', ()
 t('store: feed order, postsSince, prune and a JSON round trip', () => {
   const st = S.createStore();
   const items = [1, 2, 3].map((i) => S.makePost(bob, { fp: FP_B, nick: 'bob', text: 'p' + i, ts: NOW - (10 - i) * 1000 }));
-  for (const p of items) st.addPost(p, { via: FP_B, hops: 1, now: NOW });
+  // they arrive in the opposite order to the one they were written in
+  items.forEach((p, i) => st.addPost(p, { via: FP_B, hops: 1, now: NOW - i * 1000 }));
   assert.deepStrictEqual(st.feed({ limit: 3 }).map((x) => x.o.text), ['p3', 'p2', 'p1']);
-  assert.deepStrictEqual(st.postsSince(NOW - 8500, null, 10).map((x) => x.o.text), ['p2', 'p3']);
+  assert.deepStrictEqual(st.postsSince(NOW - 1500, null, 10).map((x) => x.o.text), ['p1', 'p2'], 'since = when they reached us');
   const st2 = S.createStore(); st2.load(JSON.parse(JSON.stringify(st.toJSON())));
   assert.strictEqual(st2.size, 3);
   st2.load({ posts: [null, { o: { k: 'post' } }, { o: 'x' }], rooms: [1, { def: {} }] });
@@ -207,6 +208,134 @@ t('a signing key is bound to one Noise fingerprint by its holder', () => {
   // the proof is no post: it never verifies as one
   const asPost = { k: 'post', v: 1, a: alice.pub, ts: NOW, fp: FP_A, nick: 'a', text: 'x', sig };
   assert.strictEqual(S.verify(asPost, NOW).ok, false);
+});
+
+t('a signature is exactly 88 base64 characters: junk around it is refused, on every kind and on load', () => {
+  // Buffer.from skips what is not base64, and the signature is not part of the
+  // id, so a relay could pad anyone's post with tens of kilobytes.
+  const junk = '!'.repeat(30000), nl = (s) => s.slice(0, 40) + '\n' + s.slice(40);
+  const def = S.makeRoom(alice, { name: 'r', ts: NOW });
+  const items = {
+    post: S.makePost(bob, { fp: FP_B, nick: 'bob', text: 'x', ts: NOW }),
+    roomdef: def,
+    member: S.makeMember(bob, { room: def.room, fp: FP_B, nick: 'bob', ts: NOW }),
+    roommsg: S.makeRoomMsg(bob, { room: def.room, fp: FP_B, nick: 'bob', text: 'hi', ts: NOW }),
+  };
+  for (const [k, o] of Object.entries(items)) {
+    assert(S.verify(o, NOW).ok, k);
+    for (const sig of [junk + o.sig, o.sig + junk, nl(o.sig), o.sig + ' ', o.sig.replace(/=+$/, ''), o.sig.slice(0, -3) + (o.sig.at(-3) === 'A' ? 'B' : String.fromCharCode(o.sig.charCodeAt(o.sig.length - 3) + 1)) + '==']) {
+      assert.strictEqual(S.verify(Object.assign({}, o, { sig }), NOW).ok, false, `${k}: accepted a signature of ${sig.length} characters`);
+    }
+  }
+  const proof = S.bindKey(alice, FP_A);
+  assert.strictEqual(S.checkBinding(alice.pub, proof + ' ', FP_A), false);
+  // what 1.4.0 may have stored is dropped when it is read back
+  const fat = (o) => Object.assign({}, o, { sig: junk + o.sig });
+  const st = S.createStore();
+  st.load({ posts: [{ o: fat(items.post), at: 1, via: FP_B, hops: 1 }, { o: items.post, at: 1, via: FP_B, hops: 1 }],
+    rooms: [{ def, joined: true, members: [fat(items.member)], msgs: [{ o: fat(items.roommsg), at: 1 }] }] });
+  assert(JSON.stringify(st.toJSON()).length < 5000, 'padded items were kept');
+  assert.strictEqual(st.size, 1, 'the clean copy is kept');
+});
+
+t('fields must be strings: an array that prints like a fingerprint is refused, an odd object does not throw', () => {
+  const def = S.makeRoom(alice, { name: 'r', ts: NOW });
+  const base = {
+    post: { k: 'post', v: 1, ts: NOW, fp: FP_B, nick: 'b', text: 'x' },
+    member: { k: 'member', v: 1, ts: NOW, room: def.room, fp: FP_B, nick: 'b' },
+    roommsg: { k: 'roommsg', v: 1, ts: NOW, room: def.room, fp: FP_B, nick: 'b', text: 'x' },
+    roomdef: { k: 'roomdef', v: 1, ts: NOW, room: def.room, name: def.name, nonce: def.nonce },
+  };
+  for (const [k, b] of Object.entries(base)) {
+    const key = k === 'roomdef' ? alice : bob;
+    assert(S.verify(S.sign(key, b), NOW).ok, k);
+    for (const f of ['fp', 'room', 'nonce']) {
+      if (!(f in b)) continue;
+      for (const bad of [[b[f]], [[b[f]]], { toString: 1, valueOf: 1 }, 7, null]) {
+        const r = S.verify(S.sign(key, Object.assign({}, b, { [f]: bad })), NOW);
+        assert.strictEqual(r.ok, false, `${k}.${f} = ${JSON.stringify(bad).slice(0, 30)}`);
+      }
+    }
+    if ('nick' in b) assert.strictEqual(S.verify(S.sign(key, Object.assign({}, b, { nick: 'a\u001b[2Jb' })), NOW).ok, false, k + ': control characters in a nick');
+  }
+});
+
+t('text, names and nicks cut at a blank still pass their own check', () => {
+  const p = S.makePost(alice, { fp: FP_A, nick: 'n'.repeat(59) + ' m', text: 'x'.repeat(S.POST_MAX - 1) + ' tail', ts: NOW });
+  assert.strictEqual(S.verify(p, NOW).error, undefined);
+  assert.strictEqual(p.text.length, S.POST_MAX - 1);
+  const def = S.makeRoom(alice, { name: 'y'.repeat(S.ROOM_NAME_MAX - 1) + ' z', ts: NOW });
+  assert.strictEqual(S.verify(def, NOW).error, undefined);
+  const m = S.makeRoomMsg(alice, { room: def.room, fp: FP_A, nick: 'a', text: 'x'.repeat(S.ROOM_MSG_MAX - 1) + '\n\ntail', ts: NOW });
+  assert.strictEqual(S.verify(m, NOW).error, undefined);
+});
+
+t('a full author list drops the oldest post, also when that is the one that just came in', () => {
+  const st = S.createStore({ maxPerAuthor: 5 });
+  const day = (d) => S.makePost(bob, { fp: FP_B, nick: 'bob', text: 'day ' + d, ts: NOW - d * 864e5 });
+  for (const d of [1, 2, 3, 4, 5]) assert.strictEqual(st.addPost(day(d), { via: FP_A, now: NOW }).status, 'new');
+  const old = day(20);
+  assert.strictEqual(st.addPost(old, { via: FP_A, now: NOW }).status, 'rejected');
+  assert.deepStrictEqual(st.feed().map((x) => x.o.text), ['day 1', 'day 2', 'day 3', 'day 4', 'day 5'], 'an older post pushed out a newer one');
+  assert.strictEqual(st.addPost(old, { via: FP_A, now: NOW }).status, 'dup', 'and it is not looked at again');
+  assert.strictEqual(st.addPost(day(0), { via: FP_A, now: NOW }).status, 'new');
+  assert.deepStrictEqual(st.feed().map((x) => x.o.text), ['day 0', 'day 1', 'day 2', 'day 3', 'day 4']);
+});
+
+t('one member flooding a room pushes out their own messages, not everybody else\'s', () => {
+  const st = S.createStore({ maxRoomMsgs: 60 }), def = S.makeRoom(alice, { name: 'r', ts: NOW - 5e6 });
+  st.addRoom(def, { joined: true, now: NOW });
+  const carol = S.loadSigningKey(S.newSigningKey()), FP_C = 'c'.repeat(32);
+  for (const [k, fp] of [[alice, FP_A], [bob, FP_B], [carol, FP_C]]) st.addMember(S.makeMember(k, { room: def.room, fp, nick: 'n', ts: NOW - 4e6 }), { now: NOW });
+  const say = (k, fp, text, ts) => st.addRoomMsg(S.makeRoomMsg(k, { room: def.room, fp, nick: 'n', text, ts }), { now: NOW }).status;
+  for (let i = 0; i < 15; i++) { say(alice, FP_A, 'alice ' + i, NOW - 3e6 + i); say(carol, FP_C, 'carol ' + i, NOW - 3e6 + i); }
+  for (let i = 0; i < 200; i++) say(bob, FP_B, 'flood ' + i, NOW + i);
+  const left = (k) => st.roomMsgs(def.room, { limit: 1000 }).filter((m) => m.o.a === k.pub).length;
+  assert.deepStrictEqual([left(alice), left(carol), left(bob)], [15, 15, 30]);
+  assert.strictEqual(say(alice, FP_A, 'still here', NOW), 'new');
+  // with nobody over their share, the oldest goes: here the one that came in
+  const one = S.createStore({ maxRoomMsgs: 3 });
+  one.addRoom(def, { joined: true, now: NOW }); one.addMember(S.makeMember(bob, { room: def.room, fp: FP_B, nick: 'b', ts: NOW - 4e6 }), { now: NOW });
+  const msg = (n) => S.makeRoomMsg(bob, { room: def.room, fp: FP_B, nick: 'b', text: 'm' + n, ts: NOW - 1000 + n });
+  for (const n of [1, 2, 3]) assert.strictEqual(one.addRoomMsg(msg(n), { now: NOW }).status, 'new');
+  assert.strictEqual(one.addRoomMsg(msg(0), { now: NOW }).status, 'rejected', 'a message that is not kept is not news, however often it is sent');
+  assert.deepStrictEqual(one.roomMsgs(def.room).map((m) => m.o.text), ['m1', 'm2', 'm3']);
+});
+
+t('a room message we hold, or one from a non-member, costs no signature check', () => {
+  const st = S.createStore(), def = S.makeRoom(alice, { name: 'r', ts: NOW });
+  st.addRoom(def, { joined: true, now: NOW });
+  const m = S.makeRoomMsg(bob, { room: def.room, fp: FP_B, nick: 'b', text: 'x', ts: NOW });
+  const broken = Object.assign({}, m, { sig: Buffer.alloc(64).toString('base64') });
+  assert.strictEqual(st.addRoomMsg(broken, { now: NOW }).error, 'not a member of this room');
+  st.addMember(S.makeMember(bob, { room: def.room, fp: FP_B, nick: 'b', ts: NOW }), { now: NOW });
+  assert.strictEqual(st.addRoomMsg(broken, { now: NOW }).status, 'rejected', 'a member\'s name on a bad signature');
+  assert.strictEqual(st.addRoomMsg(m, { now: NOW }).status, 'new');
+  assert.strictEqual(st.addRoomMsg(broken, { now: NOW }).status, 'dup');
+  for (const x of [null, undefined, 7, 'x', [], {}]) assert.strictEqual(st.addRoomMsg(x, { now: NOW }).status, 'rejected');
+});
+
+t('a room older than the 30-day window can still be joined, and a room is never full of people who left', () => {
+  // A member entry is signed once, on joining. The inviter's own entry is
+  // therefore old in an old room; refusing it refused every message it sends.
+  const later = NOW + 60 * 864e5, def = S.makeRoom(alice, { name: 'r', ts: NOW });
+  const creator = S.makeMember(alice, { room: def.room, fp: FP_A, nick: 'a', ts: NOW });
+  const st = S.createStore({ maxMembers: 3 });                     // the newcomer's store
+  st.addRoom(def, { joined: true, now: later });
+  assert.strictEqual(st.addMember(creator, { now: later }).status, 'new', 'the inviter is not a member for the newcomer');
+  assert.strictEqual(st.addRoomMsg(S.makeRoomMsg(alice, { room: def.room, fp: FP_A, nick: 'a', text: 'welcome', ts: later }), { now: later }).status, 'new');
+  assert.strictEqual(S.verify(S.makeRoomMsg(alice, { room: def.room, fp: FP_A, nick: 'a', text: 'old', ts: NOW }), later).ok, false, 'messages still age out');
+  // two people came and went; their entries go before a newcomer is refused
+  const key = () => S.loadSigningKey(S.newSigningKey());
+  const goneKeys = [key(), key()];
+  goneKeys.forEach((k, i) => st.addMember(S.makeMember(k, { room: def.room, fp: FP_B, nick: 'x', left: true, ts: NOW + i }), { now: later }));
+  // an older copy cannot bring one back while its entry is there
+  assert.strictEqual(st.addMember(S.makeMember(goneKeys[1], { room: def.room, fp: FP_B, nick: 'x', ts: NOW - 5 }), { now: later }).status, 'dup');
+  const join = (left) => st.addMember(S.makeMember(key(), { room: def.room, fp: FP_B, nick: 'n', left, ts: later }), { now: later }).status;
+  assert.strictEqual(join(true), 'rejected', 'someone unknown leaving a full room takes no place');
+  assert.strictEqual(join(), 'new'); assert.strictEqual(join(), 'new');
+  assert.strictEqual(join(), 'rejected', 'full of people who are there');
+  assert(st.room(def.room).members.has(alice.pub), 'nobody who is there was dropped');
 });
 
 console.log(failed ? `\n${failed} failed, ${passed} passed` : `\nall passed (${passed})`);

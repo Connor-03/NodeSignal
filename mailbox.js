@@ -199,8 +199,14 @@ class MailboxStore {
     return true;
   }
 
-  /** -> { ok: true } (plus duplicate: true for an id already held, stored once) or { ok: false, error }. */
-  deposit(fp, item, now = Date.now()) {
+  /**
+   * -> { ok: true } (plus duplicate: true for an id already held, stored once) or { ok: false, error }.
+   * stranger: the depositor is nobody the mailbox's operator knows. Such mail
+   * may fill at most half of a recipient's places and half of the bytes, so
+   * one peer with junk cannot keep out the mail of the operator's contacts.
+   * (The store does not record who deposited what, so it cannot count per sender.)
+   */
+  deposit(fp, item, now = Date.now(), { stranger = false } = {}) {
     const { id, blob } = item && typeof item === 'object' ? item : {};
     if (!validFp(fp)) return no('bad recipient');
     const box = this.#boxes.get(fp);
@@ -211,8 +217,9 @@ class MailboxStore {
     if (blob.length < OVERHEAD || blob[0] !== VERSION) return no('bad blob');
     if (!Number.isFinite(now)) return no('bad time');
     if (box.items.has(id)) return { ok: true, duplicate: true };
-    if (box.items.size >= this.limits.maxPerRecipient) return no('recipient full');
-    if (this.#bytes + blob.length > this.limits.maxTotalBytes) return no('mailbox full');
+    const share = stranger ? 0.5 : 1;
+    if (box.items.size >= Math.ceil(this.limits.maxPerRecipient * share)) return no('recipient full');
+    if (this.#bytes + blob.length > this.limits.maxTotalBytes * share) return no('mailbox full');
     box.items.set(id, { id, blob: Buffer.from(blob), at: now });
     this.#bytes += blob.length;
     return { ok: true };

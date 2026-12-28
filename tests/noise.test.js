@@ -1,9 +1,9 @@
-// noise.test.js: Noise_XX_25519_ChaChaPoly_SHA256 (v3) and legacy v2 checks. Plain node, no deps.
+// noise.test.js: Noise_XX_25519_ChaChaPoly_SHA256 checks. Plain node, no deps.
 //   node tests/noise.test.js
 'use strict';
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), assert = require('assert');
 const noise = require('../noise.js');
-const { HandshakeState, CipherState, v3, legacy } = noise;
+const { HandshakeState, CipherState, v3 } = noise;
 
 let failed = 0, passed = 0;
 const t = (name, fn) => {
@@ -65,9 +65,9 @@ t('at least one vector carries a handshake_hash and was checked', () => {
 /* ---- v3 wrappers ------------------------------------------------------ */
 const A = ident(), B = ident(), C = ident();
 
-t('v3 msg1 is exactly 32 bytes, v2 msg1 is 44 (responder can dispatch on length)', () => {
+t('v3 msg1 is exactly 32 bytes, and only that is accepted (the 44-byte v1.2 one is refused)', () => {
   assert.strictEqual(v3.initStart(A).msg1.length, 32);
-  assert.strictEqual(legacy.initStart(A).msg1.length, 44);
+  assert.throws(() => v3.respond(B, A.pubDer), /32 bytes/);
 });
 t('v3 handshake sizes: msg2 96 bytes, msg3 64 bytes', () => {
   const { r, f } = v3Pair(A, B);
@@ -209,14 +209,6 @@ t('fingerprintRaw(pubRaw) equals fingerprint(pubDer)', () => {
     assert(noise.publicFromPrivate(X.privRaw).equals(X.pubRaw), 'privRaw and pubRaw belong together');
   }
 });
-t('v2 and v3 report the same peerFp for the same identity (state.json pins stay valid)', () => {
-  const s = legacy.initStart(A), r = legacy.respond(B, s.msg1), f2 = legacy.initFinish(s, r.msg2), g2 = r._finish(f2.msg3);
-  const { f, g } = v3Pair(A, B);
-  assert.strictEqual(f.peerFp, f2.peerFp);
-  assert.strictEqual(g.peerFp, g2.peerFp);
-  assert.strictEqual(f.peerPub, f2.peerPub);
-  assert.strictEqual(g.peerPub, g2.peerPub);
-});
 t('identity format unchanged: newIdentity is base64 PKCS8 / SPKI DER', () => {
   const id = noise.newIdentity();
   assert.strictEqual(Buffer.from(id.pub, 'base64').length, 44);
@@ -225,51 +217,17 @@ t('identity format unchanged: newIdentity is base64 PKCS8 / SPKI DER', () => {
   assert.strictEqual(L.fp, noise.fingerprint(Buffer.from(id.pub, 'base64')));
 });
 
-/* ---- legacy v2 --------------------------------------------------------- */
-t('v2 legacy round trip works as the daemon uses it', () => {
-  const s = noise.initStart(A);
-  const r = noise.respond(B, s.msg1);
-  const f = noise.initFinish(s, r.msg2);
-  const g = r._finish(f.msg3);
-  assert.strictEqual(f.peerFp, B.fp);
-  assert.strictEqual(g.peerFp, A.fp);
-  const sa = noise.makeSession(f.tx, f.rx), sb = noise.makeSession(g.tx, g.rx);
-  for (const m of ['a', 'b', '']) assert.strictEqual(sb.decrypt(sa.encrypt(m)), m);
-  for (const m of ['c', 'd']) assert.strictEqual(sa.decrypt(sb.encrypt(m)), m);
+t('a peer cannot name a key it does not hold: the handshake fails on both sides', () => {
+  // M knows B's (then A's) public key and nothing else.
+  const M = noise.loadIdentity(noise.newIdentity());
+  const as = (v) => Object.assign({}, v, { priv: M.priv, privRaw: M.privRaw });
+  const s = v3.initStart(A), r = v3.respond(as(B), s.msg1);
+  assert.throws(() => v3.initFinish(s, r.msg2));
+  const s2 = v3.initStart(as(A)), r2 = v3.respond(B, s2.msg1), f2 = v3.initFinish(s2, r2.msg2);
+  assert.throws(() => r2.finish(f2.msg3));
 });
-t('top-level v2 names are aliases of legacy', () => {
-  for (const k of ['initStart', 'initFinish', 'respond', 'makeSession']) assert.strictEqual(noise[k], legacy[k], k);
-  assert.strictEqual(noise.PUBLEN, 44);
-});
-t('v2 legacy reproduces the pre-v3 golden vector byte for byte', () => {
-  const G = require('./vectors/noise_v2_golden.json');
-  const P8 = Buffer.from('302e020100300506032b656e04220420', 'hex');
-  const keyFrom = (b) => {
-    const privateKey = crypto.createPrivateKey({ key: Buffer.concat([P8, Buffer.alloc(32, parseInt(b, 16))]), format: 'der', type: 'pkcs8' });
-    return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
-  };
-  const idFrom = (b) => {
-    const k = keyFrom(b);
-    return noise.loadIdentity({
-      priv: k.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
-      pub: k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
-    });
-  };
-  const GA = idFrom(G.static_bytes.initiator), GB = idFrom(G.static_bytes.responder);
-  // ephemeral keys come from 32 random bytes (freshX25519 in noise.js), so the
-  // golden ones are fed in there; clamping does not change an X25519 key's use
-  const real = crypto.randomBytes;
-  const queue = [G.ephemeral_bytes.initiator, G.ephemeral_bytes.responder];
-  crypto.randomBytes = (n, ...rest) => (n === 32 && queue.length ? Buffer.alloc(32, parseInt(queue.shift(), 16)) : real(n, ...rest));
-  let s, r, f, g;
-  try {
-    s = legacy.initStart(GA); r = legacy.respond(GB, s.msg1); f = legacy.initFinish(s, r.msg2); g = r._finish(f.msg3);
-  } finally { crypto.randomBytes = real; }
-  eqHex(s.msg1, G.msg1, 'msg1'); eqHex(r.msg2, G.msg2, 'msg2'); eqHex(f.msg3, G.msg3, 'msg3');
-  eqHex(f.tx, G.tx, 'tx'); eqHex(f.rx, G.rx, 'rx');
-  assert.strictEqual(g.peerFp, G.fpA); assert.strictEqual(f.peerFp, G.fpB);
-  eqHex(legacy.makeSession(f.tx, f.rx).encrypt('hello v2'), G.frameAB, 'frame A->B');
-  eqHex(legacy.makeSession(g.tx, g.rx).encrypt('hi back'), G.frameBA, 'frame B->A');
+t('the v1.2 handshake is gone', () => {
+  for (const k of ['legacy', 'initStart', 'initFinish', 'respond', 'makeSession', 'PUBLEN']) assert(!(k in noise), k);
 });
 
 /* ---- house rules ------------------------------------------------------- */

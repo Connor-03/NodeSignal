@@ -1,8 +1,7 @@
 // hardening.test.js: fixes from the v1.3 self-review of nodesignald.js. Plain node.
 //   node tests/hardening.test.js
-// Each test fails on the code before its fix. Node 22+ for the checks that
-// drive the console over WebSocket; Linux for the many-source-address check
-// (it dials from 127.0.1.x, which only Linux routes to loopback by default).
+// Each test fails on the code before its fix. Linux for the many-source-address
+// check (it dials from 127.0.1.x, which only Linux routes to loopback by default).
 'use strict';
 const path = require('path'), fs = require('fs'), os = require('os'), net = require('net'), http = require('http'), crypto = require('crypto');
 const assert = require('assert');
@@ -19,7 +18,6 @@ const t = async (name, fn) => {
   catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n')[0]); }
 };
 const skip = (name, why) => { skipped++; console.log(`  skip ${name}: ${why}`); };
-const HAS_WS = typeof WebSocket !== 'undefined';
 
 function start(data, extra = []) {
   const c = spawn(process.execPath, [path.join(ROOT, 'nodesignald.js'), '--onion', 'off', '--no-update-check', '--nick', 'hard', '--no-rpc', '--bind', '127.0.0.1',
@@ -39,24 +37,10 @@ function health() {
   });
 }
 async function up() { for (let i = 0; i < 80; i++) { try { return await health(); } catch { } await sleep(100); } throw new Error('daemon did not start'); }
-function page() {
-  return new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: WEB, path: '/', headers: { Host: `127.0.0.1:${WEB}`, Accept: 'text/html' } }, (res) => {
-      let b = ''; res.on('data', (d) => (b += d)); res.on('end', () => resolve(b));
-    }).on('error', reject);
-  });
-}
+// the shared raw client, so this runs on every Node version
 async function ui() {
-  const token = (/name="ns-action-token" content="([^"]+)"/.exec(await page()) || [])[1];
-  return new Promise((resolve, reject) => {
-    const w = new WebSocket(`ws://127.0.0.1:${WEB}/ws`); const seen = [];
-    w.onmessage = (e) => seen.push(JSON.parse(e.data)); w.onerror = () => reject(new Error('ws error'));
-    w.onopen = () => resolve({
-      send: (o) => w.send(JSON.stringify(Object.assign({ token }, o))),
-      async next(pred, ms = 8000) { const end = Date.now() + ms; while (Date.now() < end) { const i = seen.findIndex(pred); if (i >= 0) return seen.splice(i, 1)[0]; await sleep(25); } throw new Error('timed out waiting for a reply'); },
-      close: () => w.close(),
-    });
-  });
+  const u = await require('./harness.js').ui({ web: WEB });
+  return { send: u.send, next: u.wait, close: u.close };
 }
 
 // Length-prefixed frames, as on :8788.
@@ -130,10 +114,7 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
     } finally { await stop(c); }
   });
 
-  if (!HAS_WS) {
-    skip('vault.change shares the unlock backoff', 'needs Node 22+ (WebSocket)');
-    skip('the :8333 user agent is cleaned and capped', 'needs Node 22+ (WebSocket)');
-  } else {
+  {
     /* 3. Root cause: vault.change called store.unlock directly, outside the
        exponential backoff that vault.unlock applies, so the change form
        could test passphrases at full speed. */
@@ -203,10 +184,14 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
         const firstId = noise.loadIdentity(noise.newIdentity());
         for (let i = 0; i < 256; i++) if (await stranger(`127.0.${1 + Math.floor(i / 250)}.${(i % 250) + 1}`, null, i === 0 ? firstId : undefined)) ok++;
         assert.strictEqual(ok, 256, 'the first 256 strangers are accepted');
-        assert.strictEqual(await stranger('127.0.9.1'), null, 'the 257th is refused');
+        // The 257th is let in and the one heard from longest ago, who never
+        // wrote anything, makes room: refusing would let 256 throwaway keys
+        // lock out everybody after them.
+        assert(await stranger('127.0.9.1'), 'the 257th is accepted');
         assert.strictEqual((await health()).contacts, 256);
-        assert.match(c.log, /refused a new contact/);
-        if (HAS_WS) {   // the operator's own contacts are never refused
+        await sleep(300);
+        assert(!stateFile(d).contacts['127.0.1.1'] && stateFile(d).contacts['127.0.9.1'], 'the oldest silent one went');
+        {   // the operator's own contacts are never refused
           const u = await ui(); u.send({ type: 'contact.add', host: '198.51.100.9', port: 8788 });
           await u.next((m) => m.type === 'contact' && m.contact.host === '198.51.100.9'); u.close();
           assert.strictEqual((await health()).contacts, 257);
@@ -288,10 +273,7 @@ const stateFile = (d) => JSON.parse(fs.readFileSync(path.join(d, 'state.json'), 
     } finally { await stop(c); slow.close(); }
   });
 
-  if (!HAS_WS) {
-    skip('a message to an address that leads back to this daemon fails', 'needs Node 22+ (WebSocket)');
-    skip('a peer with no headers has an unknown height', 'needs Node 22+ (WebSocket)');
-  } else {
+  {
     /* 8. Root cause: nothing compared the key a dialled peer presented with
        our own. A peer that reached the node through Tor shows in getpeerinfo
        as 127.0.0.1; clicking it dialled this daemon, which acked its own

@@ -181,6 +181,57 @@ const ms = (fn) => { const s = process.hrtime.bigint(); try { fn(); } catch (e) 
     await assert.rejects(backup.exportBackupAsync(payload, 'short'), /at least 8/);
   });
 
+  /* ---- what a backup holds, and merging it into what is there ---- */
+  const A = 'a'.repeat(32), B = 'b'.repeat(32), C = 'c'.repeat(32), ONION = 'o'.repeat(56) + '.onion';
+  const full = { peerPub: 'cHVi', signPub: 'c2ln', skp: 'cHJvb2Y=', onion: ONION, mailboxes: [{ host: '198.51.100.9', port: 8788, fp: C }] };
+  const roundTrip = (st) => JSON.parse(JSON.stringify(backup.buildPayload({ identity: payload.identity || { priv: 'x', pub: 'y' }, contacts: st }, null)));
+  const merge = (contacts, p) => backup.mergePayload({ identity: { priv: 'old', pub: 'old' }, contacts }, null, p);
+
+  await t('a backup holds everyone the operator added or wrote to, also peers known by key only', () => {
+    const p = roundTrip({
+      '192.0.2.1': { host: '192.0.2.1', port: 8788, nick: 'ann', peerFp: A, established: true, msgs: [{ text: 'secret' }], ...full },
+      ['tor:' + B]: { host: 'tor:' + B, port: 8788, nick: 'bob', peerFp: B, established: true, msgs: [], onion: ONION },
+      ['peer:' + C]: { host: 'peer:' + C, port: 8790, nick: 'cat', peerFp: C, msgs: [], addr: '198.51.100.7' },
+      ['tor:' + A]: { host: 'tor:' + A, peerFp: A, inbound: true, msgs: [] },          // only called us
+      ['peer:' + 'd'.repeat(32)]: { host: 'peer:' + 'd'.repeat(32), auto: true, msgs: [] },   // made for a room
+    });
+    assert.deepStrictEqual(p.contacts.map((c) => c.host), ['192.0.2.1', 'tor:' + B, 'peer:' + C]);
+    assert(!JSON.stringify(p).includes('secret'), 'message history stays on the machine');
+    const { state, added } = merge({}, p);
+    assert.strictEqual(added, 3);
+    const bob = state.contacts['tor:' + B], cat = state.contacts['peer:' + C];
+    assert.deepStrictEqual([bob.peerFp, bob.onion, bob.established, bob.nick], [B, ONION, true, 'bob'], 'still reachable after a restore');
+    assert.deepStrictEqual([cat.peerFp, cat.addr, cat.port], [C, '198.51.100.7', 8790]);
+  });
+
+  await t('restore over a contact that is here already: the pin and the details come back, history stays', () => {
+    const p = roundTrip({ '192.0.2.1': { host: '192.0.2.1', port: 8790, nick: 'ann', peerFp: A, established: true, msgs: [], ...full } });
+    // ann called the new install before the restore (same key), or was added with no key yet
+    for (const have of [{ host: '192.0.2.1', nick: '', peerFp: A, inbound: true, msgs: [{ id: '1', text: 'hi' }] }, { host: '192.0.2.1', nick: '', msgs: [{ id: '1', text: 'hi' }] }]) {
+      const before = JSON.stringify(have);
+      const c = merge({ '192.0.2.1': have }, p).state.contacts['192.0.2.1'];
+      assert.strictEqual(c.peerFp, A, 'the pinned key was lost');
+      assert.deepStrictEqual([c.nick, c.port, c.established, c.inbound, c.onion, c.signPub, c.skp], ['ann', 8790, true, undefined, ONION, full.signPub, full.skp]);
+      assert.deepStrictEqual([c.mailboxes, c.msgs], [full.mailboxes, have.msgs]);
+      assert.strictEqual(JSON.stringify(have), before, 'mergePayload changed the state it was given');
+    }
+  });
+
+  await t('restore never replaces a pinned key: a different one is held for the operator to decide', () => {
+    const p = roundTrip({ '192.0.2.1': { host: '192.0.2.1', port: 8788, nick: 'ann', peerFp: A, established: true, msgs: [], ...full } });
+    const c = merge({ '192.0.2.1': { host: '192.0.2.1', nick: 'other', peerFp: B, inbound: true, msgs: [] } }, p).state.contacts['192.0.2.1'];
+    assert.deepStrictEqual([c.peerFp, c.nick, c.inbound, c.established, c.signPub], [B, 'other', true, undefined, undefined]);
+    assert.strictEqual((c.pendingFp || {}).got, A, 'the key the backup had pinned was dropped without a word');
+  });
+
+  await t('contacts named like Object.prototype members are not merged', () => {
+    const evil = JSON.parse('{"kind":"nodesignal-identity","v":1,"identity":{"priv":"x","pub":"y"},"contacts":[{"host":"__proto__","peerFp":"' + A + '"},{"host":"constructor"},{"host":"toString","nick":"fine"},null,{"host":7}]}');
+    const { state, added } = merge({}, evil);
+    assert.strictEqual(added, 1); assert.strictEqual(state.contacts.toString.nick, 'fine');
+    assert.strictEqual({}.peerFp, undefined);
+    assert.throws(() => backup.mergePayload({}, null, { kind: 'other' }), /does not hold a NodeSignal identity/);
+  });
+
   console.log(failed ? `\n${failed} failed, ${passed} passed` : `\nall passed (${passed})`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

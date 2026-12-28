@@ -198,6 +198,22 @@ t('per-recipient cap: the next deposit is refused, other recipients are unaffect
   assert.deepStrictEqual(s.deposit(FP(1), { id: 'd', blob: fakeBlob() }, 0), { ok: true }, 'room again after an ack');
 });
 
+t('strangers may fill only half: junk from one peer leaves room for the operator\'s contacts', () => {
+  const s = mailbox.createStore({ maxPerRecipient: 10, maxBlobBytes: 300, maxTotalBytes: 3000 });
+  s.register(FP(1), 0); s.register(FP(2), 0);
+  const put = (n, id, size, stranger) => s.deposit(FP(n), { id, blob: fakeBlob(size) }, 0, { stranger });
+  let held = 0;
+  for (let i = 0; i < 50; i++) held += put(1, 'junk' + i, mailbox.OVERHEAD, true).ok ? 1 : 0;
+  assert.strictEqual(held, 5);
+  assert.deepStrictEqual(put(1, 'more', mailbox.OVERHEAD, true), { ok: false, error: 'recipient full' });
+  assert.deepStrictEqual(put(1, 'friend', 200, false), { ok: true });
+  assert.deepStrictEqual(s.deposit(FP(1), { id: 'plain', blob: fakeBlob(200) }, 0), { ok: true }, 'without the flag, as before');
+  // and the same over the whole mailbox: 1025 bytes are held now, half is 1500
+  assert.deepStrictEqual(put(2, 'a', 300, true), { ok: true });
+  assert.deepStrictEqual(put(2, 'b', 300, true), { ok: false, error: 'mailbox full' });
+  assert.deepStrictEqual(put(2, 'c', 300, false), { ok: true });
+});
+
 t('total byte cap: counted across recipients, freed by ack and unregister', () => {
   const s = mailbox.createStore({ maxTotalBytes: 600 });
   s.register(FP(1), 0); s.register(FP(2), 0);

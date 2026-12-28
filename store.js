@@ -68,8 +68,12 @@ function aeadOpen(key, nonce, ct, ad) {
 function kek(passphrase, kdf) {
   if (!kdf || kdf.name !== 'scrypt') return Promise.reject(new Error('unsupported KDF'));
   const N = Number(kdf.N), r = Number(kdf.r), p = Number(kdf.p);
-  // refuse absurd parameters from a tampered file instead of exhausting memory
-  if (!(N >= 1 << 14 && N <= 1 << 20 && r >= 1 && r <= 16 && p >= 1 && p <= 4)) return Promise.reject(new Error('bad KDF parameters'));
+  // refuse absurd parameters from a tampered file instead of exhausting memory:
+  // each within its range, and together at most 256 MiB (scrypt needs about
+  // 128 * N * r bytes) and four times the default work, as in backup.js. The
+  // ranges alone let N = 2^20 with r = 16 through, which asks for 2 GiB.
+  if (!(N >= 1 << 14 && N <= 1 << 20 && r >= 1 && r <= 16 && p >= 1 && p <= 4)
+    || 128 * N * r > 256 * 1024 * 1024 || N * r * p > 4 * KDF.N * KDF.r * KDF.p) return Promise.reject(new Error('bad KDF parameters'));
   return new Promise((resolve, reject) => crypto.scrypt(String(passphrase).normalize('NFC'), unb64(kdf.salt), 32,
     { N, r, p, maxmem: 160 * N * r + 1024 * 1024 }, (e, k) => (e ? reject(e) : resolve(k))));
 }

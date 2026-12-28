@@ -21,15 +21,12 @@
 //
 // Identity is a persistent X25519 keypair stored in state.json as base64
 // PKCS8 DER (private) and base64 SPKI DER (public). A peer's fingerprint is
-// sha256(SPKI DER) truncated to 32 hex chars, identical for v2 and v3, so
+// sha256(SPKI DER) truncated to 32 hex chars, as in every version so far, so
 // TOFU pins recorded by older builds stay valid.
 //
-// v2 (legacy): the earlier custom "XX-style" handshake (crypto.hkdfSync with
-// ad-hoc labels, DER-encoded keys on the wire, msg1 = 44 bytes). It is NOT
-// Noise-compliant and is kept, byte-for-byte unchanged, only so that peers
-// still running 1.2 can talk to this one. 1.3's notes said it would go in
-// the next release; 1.4.0 still ships it, and it is removed in 1.5. A responder can tell the two apart by msg1
-// length: 32 bytes means v3, 44 bytes means v2.
+// The custom handshake of NodeSignal 1.2 (msg1 of 44 bytes) was still answered
+// until 1.4 and is gone since 1.5. It was not Noise, and finishing it proved
+// nothing about the peer: anyone who knew a public key could name it.
 // ============================================================================
 'use strict';
 const crypto = require('crypto');
@@ -44,7 +41,7 @@ const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex
 const NONCE_MAX = (1n << 64n) - 1n;   // reserved by the spec, never used
 
 /* ---------------------------------------------------------------------------
- * Fingerprints and identity (shared by v2 and v3)
+ * Fingerprints and identity
  * ------------------------------------------------------------------------- */
 function fingerprint(pubDer) {
   return crypto.createHash('sha256').update(pubDer).digest('hex').slice(0, 32);
@@ -80,7 +77,7 @@ function loadIdentity(id) {
   if (pubDer.length !== 44 || !pubDer.subarray(0, 12).equals(SPKI_X25519_PREFIX)) throw new Error('identity: public key is not X25519 SPKI DER');
   const privRaw = Buffer.from(priv.export({ format: 'jwk' }).d, 'base64url');
   return {
-    priv, pubDer, pub: legacyImpPub(pubDer),
+    priv, pubDer, pub: crypto.createPublicKey({ key: pubDer, format: 'der', type: 'spki' }),
     pubRaw: Buffer.from(pubDer.subarray(12)), privRaw,
     fp: fingerprint(pubDer),
   };
@@ -335,97 +332,9 @@ const v3 = {
   },
 };
 
-/* ---------------------------------------------------------------------------
- * v2 legacy handshake: kept unchanged for one release of compatibility only.
- * NOT Noise-compliant. Remove once no v2 peers remain.
- * ------------------------------------------------------------------------- */
-const PROLOGUE = Buffer.from('NodeSignal-noise-v1');
-const legacyHKDF = (salt, ikm, info, n = 32) => Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, n));
-const dh = (priv, pub) => crypto.diffieHellman({ privateKey: priv, publicKey: pub });
-const genEph = () => freshX25519();
-const rawPub = (k) => k.export({ type: 'spki', format: 'der' });          // 44 bytes
-function legacyImpPub(b) { return crypto.createPublicKey({ key: b, format: 'der', type: 'spki' }); }
-const impPub = legacyImpPub;
-const PUBLEN = 44;
-
-function mixKey(ck, ikm) {
-  const out = legacyHKDF(ck, ikm, Buffer.from('ns-mix'), 64);
-  return { ck: out.slice(0, 32), k: out.slice(32, 64) };
-}
-const nonceBuf = (n) => { const b = Buffer.alloc(12); b.writeBigUInt64LE(BigInt(n), 4); return b; };
-function seal(k, n, pt, ad) {
-  const c = crypto.createCipheriv('chacha20-poly1305', k, nonceBuf(n), { authTagLength: 16 });
-  if (ad) c.setAAD(ad);
-  return Buffer.concat([c.update(pt), c.final(), c.getAuthTag()]);
-}
-function open(k, n, ct, ad) {
-  const c = crypto.createDecipheriv('chacha20-poly1305', k, nonceBuf(n), { authTagLength: 16 });
-  if (ad) c.setAAD(ad);
-  c.setAuthTag(ct.slice(-16));
-  return Buffer.concat([c.update(ct.slice(0, -16)), c.final()]);
-}
-
-/* ---- v2 initiator ---- */
-function initStart(self) {
-  const e = genEph();
-  return { self, e, msg1: rawPub(e.publicKey) };
-}
-function initFinish(st, msg2) {
-  const beRaw = msg2.slice(0, PUBLEN);
-  const bobStaticCt = msg2.slice(PUBLEN);
-  const be = impPub(beRaw);
-  let ck = Buffer.concat([PROLOGUE, Buffer.alloc(32)]).slice(0, 32);
-  let r = mixKey(ck, dh(st.e.privateKey, be)); ck = r.ck;                    // ee
-  const peerPubDer = open(r.k, 0, bobStaticCt, st.msg1);                     // decrypt responder static
-  r = mixKey(ck, dh(st.e.privateKey, impPub(peerPubDer))); ck = r.ck;       // es
-  const myStaticCt = seal(r.k, 0, st.self.pubDer, beRaw);
-  const r2 = mixKey(ck, dh(st.self.priv, be)); ck = r2.ck;                  // se
-  const session = legacyHKDF(ck, Buffer.alloc(0), Buffer.from('ns-session'), 64);
-  return {
-    msg3: myStaticCt,
-    peerFp: fingerprint(peerPubDer),
-    peerPub: peerPubDer.toString('base64'),
-    tx: session.slice(0, 32), rx: session.slice(32, 64),
-  };
-}
-/* ---- v2 responder ---- */
-function respond(self, msg1) {
-  const e = genEph();
-  let ck = Buffer.concat([PROLOGUE, Buffer.alloc(32)]).slice(0, 32);
-  let r = mixKey(ck, dh(e.privateKey, impPub(msg1))); ck = r.ck;             // ee
-  const staticCt = seal(r.k, 0, self.pubDer, msg1);
-  const r2 = mixKey(ck, dh(self.priv, impPub(msg1))); ck = r2.ck;           // es
-  const msg2 = Buffer.concat([rawPub(e.publicKey), staticCt]);
-  // msg3 is sealed by the initiator with the post-'es' key (r2.k); the
-  // responder must open it with the SAME key, then advance with 'se'.
-  return { e, ck, k_msg3: r2.k, msg2, self,
-    _finish(msg3) {
-      const peerPubDer = open(this.k_msg3, 0, msg3, rawPub(this.e.publicKey));
-      const rr = mixKey(this.ck, dh(this.e.privateKey, impPub(peerPubDer)));  // se
-      const session = legacyHKDF(rr.ck, Buffer.alloc(0), Buffer.from('ns-session'), 64);
-      return {
-        peerFp: fingerprint(peerPubDer),
-        peerPub: peerPubDer.toString('base64'),
-        rx: session.slice(0, 32), tx: session.slice(32, 64),   // mirror of initiator
-      };
-    } };
-}
-/* ---- v2 transport: AEAD frames with per-direction counters ---- */
-function makeSession(tx, rx) {
-  let sN = 0, rN = 0;
-  return {
-    encrypt: (plaintext) => seal(tx, sN++, Buffer.from(plaintext, 'utf8')),
-    decrypt: (frame) => open(rx, rN++, frame).toString('utf8'),
-  };
-}
-const legacy = { initStart, initFinish, respond, makeSession };
-
 module.exports = {
   newIdentity, loadIdentity, fingerprint, fingerprintRaw,
   PROTOCOL_NAME, PROLOGUE_V3, MAX_MSG,
   HandshakeState, CipherState, publicFromPrivate,
   v3,
-  legacy,
-  // deprecated top-level aliases of the v2 functions, removed with v2
-  initStart, initFinish, respond, makeSession, PUBLEN,
 };
