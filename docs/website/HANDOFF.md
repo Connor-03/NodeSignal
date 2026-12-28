@@ -24,7 +24,7 @@ listed here is as before.
   set.
 - **A notice for anyone on 1.4.0**, worth a short box near the download links
   (copy below).
-- **A second security review**, again by AI agents run by the project: 39
+- **A second security review**, again by AI agents run by the project: 54
   problems found and fixed. Not an outside audit.
 - **Honest limits changed:** the 1.2 handshake is gone, the relay sees less
   than the mailbox did, and calling peers is a new trade-off.
@@ -354,8 +354,8 @@ From `SECURITY-CRITIQUE.md` and the project guide. These belong on the site.
   Noise specification correctly. They say nothing about the daemon around
   it. Nobody outside the project has audited it.
 - **The reviews so far were done by AI agents the project ran.** Two rounds:
-  33 problems found before 1.4.0, 39 more before 1.5.0, several of them
-  serious, all fixed with tests. `SECURITY-CRITIQUE.md` sections 10 and 11
+  33 problems found before 1.4.0, 54 more before 1.5.0, several of them
+  serious, all fixed. `SECURITY-CRITIQUE.md` sections 10 and 11
   list each one and what is still open. Say it this way: useful, not an audit.
 - **It only finds the peers your own node has**, and only those whose
   operators chose to say so. Everyone else is reached by a contact link.

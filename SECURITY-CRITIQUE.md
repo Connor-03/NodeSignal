@@ -21,7 +21,7 @@
 > it.
 
 > **Update (v1.5, Dec 2026):** a second review of the whole code, again by AI
-> agents run by the project, found 39 problems, several of them serious. All
+> agents run by the project, found 54 problems, several of them serious. All
 > are fixed and listed in section 11 with what is still open. If you ran
 > 1.4.0, two of them need something from you: see `CHANGELOG.md`, 1.5.0.
 
@@ -61,7 +61,7 @@
 | Mailbox (relay) metadata | **[REDUCED in v1.5]**: a relay cannot read mail and, since 1.5, is not told who wrote it. It sees who gets mail, when, a rounded size, and the sender's IP address unless Tor is used (section 11) |
 | Calls to peers that advertise NodeSignal | **[NEW in v1.5]**: tells the called peer our NodeSignal name and key. On by default only while our own node advertises; a switch on the Status page (section 11) |
 | Session cookie readable by other local web servers | **[FIXED in v1.5]**: a random path per sign-in, and the cookie alone opens nothing (section 11) |
-| Second review of the whole code (AI agents run by the project) | **[FIXED in v1.5]**: 39 findings, section 11. Not an outside review |
+| Second review of the whole code (AI agents run by the project) | **[FIXED in v1.5]**: 54 findings, section 11. Not an outside review |
 | Update supply chain | **[NEW in v1.4]**: in-app installs need a release manifest signed with a key shipped in the app; root re-checks everything, working as the daemon's account in its folder; no downgrades. Only a published release is signed. A key kept as a GitHub Actions secret means a compromised GitHub account can sign (section 9) |
 | Pre-release review of 1.4 (four reviewers and a final check, AI agents run by the project) | **[FIXED in v1.4]**: a stored XSS in the console, root escalations through links in folders other accounts own, peers choosing their contact key or pinning keys for others, prototype pollution, a Tor control impostor, floods and memory growth. Each is in section 10 with its test and what is still open. Not an outside review |
 
@@ -549,7 +549,8 @@ and the installers, setup and release workflow. They were AI agents run by the
 project, asked to prove what they claimed. This is still not the outside
 review. Severity is the reviewers'. Each daemon finding has a test in
 `tests/regress15.test.js` unless another suite is named, and each of those
-tests was run against 1.4.0 and fails there.
+tests was run against 1.4.0 and fails there. A fourth reviewer then read the
+code written for 1.5 (last table).
 
 **The daemon**
 
@@ -605,6 +606,32 @@ tests was run against 1.4.0 and fails there.
 | 38 | Low | bitcoin.conf was read unlike bitcoind reads it (sections, prefixes, first of several, test chains, relative paths, snap) | It follows bitcoind's rules [setup-core] |
 | 39 | Low | A pre-release .deb sorted after its release, a version typed into the release workflow was checked line by line, and a tag could be reused for another commit | `~rc`, a check of the whole text, and a comparison of commits [updater] |
 
+**Found while reading the code written for 1.5**
+
+By the fourth reviewer, before the release, most of it with a script that
+showed it. 40, 49, 50 and 52 were new in that code, and 43 and 44 are gaps in
+the fix for 15. The others were in 1.4.0 as well, and the first three
+reviewers had missed them. The tests named fail on the code before the fix;
+52 to 54 were found by reading and have no test of their own.
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 40 | High | A node peer could write somebody else's onion into its user agent and call us. Its key was filed as the one found at that onion, and the first message to the onion's owner went to the caller | A caller is noted only at the address its call came from. For an onion, only our own call to it counts, and only a key that answered our call is pinned [onion] |
+| 41 | Medium | The record left by a stranger's call was found before the contact the operator then added: no relay, and waiting messages stayed waiting | The contact the operator chose comes first, and the conversation moves with it [whose] |
+| 42 | Medium | A contact filed without a key took the key of whoever called from its address, even a key known to be another contact's, and the waiting message went there | A known key is that contact, wherever it calls from [whose] |
+| 43 | Medium | Until Tor or the node had answered after a start, addresses that belong behind a proxy were called directly | An onion we had before counts as Tor being here; until the node has answered once, no public address is called [direct] |
+| 44 | Low | Beside a node on I2P only, public addresses were called directly, and an I2P name was looked up in DNS | Neither IPv4 nor IPv6 means hidden; I2P names are refused [direct] |
+| 45 | Medium | An RPC reply cut off halfway left that poll unfinished for ever, and no other started: the map stood still | The cut is an error like any other [cutoff] |
+| 46 | Medium | All waiting messages were written at once. Over 1 MB on a slow line we hung up on a peer that was reading, on every try | Sent in step with the connection, like room history and mail [backlog] |
+| 47 | Low | One console frame with an odd `type` stopped the daemon, from any program on the machine when no login token is set | Ignored [frame] |
+| 48 | Low | Signing out left consoles of that session connected; a second cookie of the same name, set by any local web server, locked the operator out | They are disconnected; every cookie of that name is tried [login] |
+| 49 | Low | A link that leads only to a relay reset the port of a contact already filed | It says nothing about the port [whose] |
+| 50 | Low | A second daemon behind one router raised a false key alarm for a contact at that address by calling us as a node peer | The alarm comes when it speaks as that contact [greeting] |
+| 51 | Medium | After a new key was accepted, messages sealed to the old one stayed "held" at the relay, where nobody can open them any more | They are sent again [newkey] |
+| 52 | Low | One relay that never confirms could hold all four places for deposits | Eight places, two per relay |
+| 53 | Low | `social.json` or `mailbox.json` that exists but cannot be read was treated as absent, and the next save replaced it. A failed save was not tried again | Never written over, and tried again after a minute |
+| 54 | Low | Peers could name IPv4-mapped loopback and link-local addresses for us to call | Refused |
+
 **What the new parts add**
 
 | Surface | What it exposes | What bounds it |
@@ -615,8 +642,13 @@ tests was run against 1.4.0 and fails there.
 
 **Still open, in honest terms**
 
-- A stranger's first letter to someone new can be crowded out by other
-  strangers: the recipient's space for them is shared.
+- A letter without a sender can be crowded out: a relay cannot tell a friend's
+  from anyone else's, so all of them share half of the recipient's space
+  there. About 100 junk letters fill it until the recipient collects. The
+  sender's daemon keeps the message and goes on trying.
+- When the node has never answered over RPC, messages to public addresses
+  wait and say why. That is on purpose: calling them could show an address
+  the node hides.
 - One key links whatever addresses it is used at. An operator who is
   reachable by IP address and by onion can be recognised as one.
 - NodeSignal still trusts a claimed room address enough to dial it (through

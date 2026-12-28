@@ -260,7 +260,9 @@ runs all of it):
   whose user agent carries `nodesignal`, `nodesignal@<port>`,
   `nodesignal@<onion id>` or `nodesignal@<onion id>-<port>` is called with a
   hello marked `probe: true`. No message, no contact on either side; the
-  answer (key, nick, offers a relay) is kept in memory and shown. Setting
+  answer (key, nick, offers a relay) is kept in memory and shown. A key counts
+  as found at an address only when it answered OUR call there (`f.own`): a
+  user agent can name anybody's onion. Setting
   `autolink`, default: on while our own node advertises. The first message to
   such a peer pins the key that answered (`pinnedBy: 'found'`).
 - **uacomment**: never write a `:` there. bitcoind refuses to START on
@@ -279,7 +281,13 @@ runs all of it):
   together keep `STRANGER_BYTES` of text.
 - **The node's proxy**: `noteNodeProxy` keeps it in `state.nodeProxy`, and
   `useProxy(host, claimed)` decides for every dial. New outbound connections
-  must go through it.
+  must go through it. `state.nodeProxy` is a string, `false` (the node said it
+  has none) or absent (it never answered): while absent, `dial` refuses
+  public addresses (`proxyUnknown`).
+- **Whose key** (`contactFor`, `contactByKey`): a known key is that contact,
+  the operator's own record first, whatever is filed at the address.
+- **Long answers** go through `link.queue`, never a loop of `link.send`: past
+  `LINK_MAX_BUFFER` the link is dropped.
 - **Console sessions**: with a web token set, `/s/<22 characters>/` plus the
   cookie limited to that path. `/` and `/ws` work with no token set, or with
   `Authorization: Bearer`.
@@ -430,9 +438,9 @@ status table. Keep it current whenever security changes.
   problems, also fixed. `SECURITY-CRITIQUE.md` section 10 lists all 33 and
   what is still open. This is not the outside review below: the reviewers
   were agents run by the project.
-- Second review (v1.5): three AI reviewers over the whole code, 39 findings,
-  all fixed with tests (`tests/regress15.test.js` holds one per daemon
-  finding). `SECURITY-CRITIQUE.md` section 11 lists them and what is open.
+- Second review (v1.5): three AI reviewers over the whole code and a fourth
+  over the new code, 54 findings, all fixed (`tests/regress15.test.js` holds a
+  test for nearly every daemon finding). `SECURITY-CRITIQUE.md` section 11 lists them and what is open.
 - Never create keys with `crypto.generateKeyPairSync` (decided Oct 2026):
   on Node 18, exporting a key it made can deadlock the process (found when
   CI hung). Import random bytes as PKCS8 instead (`freshX25519` in

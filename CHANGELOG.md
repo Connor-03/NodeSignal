@@ -53,7 +53,9 @@ you upgrade.
   waits for you.
 - **A node behind a proxy or Tor keeps NodeSignal behind it too.** When
   bitcoind reports a proxy, NodeSignal makes its own calls through the same
-  one, and remembers that for when the node is down.
+  one, and remembers that for when the node is down. Until your node has
+  answered NodeSignal once, public addresses are not called at all, and a
+  waiting message says so.
 - `advertise` names your port when it is not 8788 (`nodesignal@9000`).
 - A slow Tor circuit no longer cuts off posts, rooms and relays: the daemon
   used to hang up after 2.5 quiet seconds, before the other side had said
@@ -83,7 +85,8 @@ you upgrade.
 ### Security
 
 Three reviewers (AI agents run by the project, each given one area) read the
-whole code again, and a fourth read the new parts. Not an outside review.
+whole code again, and a fourth read what was written for 1.5. They found 54
+problems, all fixed. Not an outside review.
 Every finding is in `SECURITY-CRITIQUE.md`, section 11, with its fix. The
 ones that mattered most:
 
@@ -97,6 +100,11 @@ ones that mattered most:
   old key could receive the next message.
 - One letter from a stranger made your daemon call an address the letter
   named, which showed them yours. Nothing is called before you answer.
+- A message for a contact whose key was not known yet could go to another
+  contact who called from the same address.
+- When bitcoind was stopped in the middle of an answer, the map stood still
+  until NodeSignal was restarted.
+- A large backlog (over 1 MB) for a contact on a slow line never arrived.
 - One malformed letter at a relay blocked all mail behind it for good.
 - Strangers could fill the disk (about 150 MB in `state.json`, rewritten at
   every change) and make an open console use hundreds of megabytes. All

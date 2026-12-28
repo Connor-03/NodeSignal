@@ -44,7 +44,7 @@ Double-clicking nodesignald.js opens an error about "JScript"
 BITCOIN RPC
 -----------------------------------------------------------------------
 
-Banner says "Bitcoin RPC not connected" / the peer map is empty
+Banner says "Your Bitcoin node is not connected" / the peer map is empty
     The daemon cannot log in to your node. Check the log:
         Linux:    journalctl -u nodesignal -n 40 --no-pager
         Windows:  %LOCALAPPDATA%\NodeSignal\nodesignal.log
@@ -97,8 +97,16 @@ MESSAGING
     They were not reachable, so your daemon left the message at the relay
     they use. It turns to "delivered" once their daemon has collected it.
     Someone you never talked to confirms only once they answer. A relay
-    keeps mail for 7 days; after that the message says it was never
-    collected.
+    keeps mail for 7 days; after that the message says that nothing came
+    back to say it was read.
+
+"waiting for your Bitcoin node to answer once"
+    NodeSignal has never heard from your node, so it cannot tell whether
+    the node hides its address behind a proxy or Tor, and calls no public
+    address until it can. Fix the connection to the node first (see
+    "Bitcoin RPC" above; most often the node needs one restart after
+    setup).
+    Onion, Tailscale and local addresses are not affected.
 
 The Bitcoin node does not start after "advertise on" (NodeSignal 1.4.0)
     bitcoind reports: User Agent comment (nodesignal:...) contains unsafe
