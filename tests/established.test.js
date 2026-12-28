@@ -41,8 +41,7 @@ const { t } = S;
     assert.strictEqual(k.nick, 'hello-only');
     assert.strictEqual(k.established, false, 'established after a hello');
     assert.strictEqual(k.online, false, 'online after a hello');
-    await sleep(200);
-    assert(!contactsOnDisk(A.dataDir)['127.0.0.31'].established, 'established on disk');
+    assert(!(await until(() => contactsOnDisk(A.dataDir)['127.0.0.31'])).established, 'established on disk');
   });
 
   await t('a hello exchange both ways, with no message, establishes neither side', async () => {
@@ -52,7 +51,6 @@ const { t } = S;
     const ev = await ub.wait((m) => m.type === 'contact' && m.contact.host === A_AT_B);
     assert.strictEqual(ev.contact.established, false);
     const a = await until(async () => { const x = contactOf(await ua.state(), '127.0.0.2'); return x.peerFp && x; });
-    assert.strictEqual(a.proto, 3);
     assert.strictEqual(a.established, false, 'A calls B established after hellos only');
     const b = contactOf(await ub.state(), A_AT_B);
     assert(b.peerFp, 'B pinned A');

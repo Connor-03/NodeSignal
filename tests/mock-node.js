@@ -65,7 +65,7 @@ function rpcServer({ port = 18332, host = '127.0.0.1', npeers = 22, nodesignalPe
       let j; try { j = JSON.parse(b); } catch { res.writeHead(400); return res.end(); }
       if (!allowed(user, j.method)) { res.writeHead(403); return res.end(); }
       const result = {
-        getnetworkinfo: { subversion: '/Satoshi:29.0.0/', connections: list.length },
+        getnetworkinfo: Object.assign({ subversion: '/Satoshi:29.0.0/', connections: list.length }, srv.net),
         getblockchaininfo: { blocks: 950000, chain: 'main', pruned: false },
         getpeerinfo: list,
       }[j.method];
@@ -75,6 +75,7 @@ function rpcServer({ port = 18332, host = '127.0.0.1', npeers = 22, nodesignalPe
     });
   });
   srv.reload = () => { ac = readAuthConf(conf); };          // a node restart, as far as RPC logins go
+  srv.net = {};                                             // more of getnetworkinfo (user agent, networks): tests may set it
   srv.peers = list;                                         // what getpeerinfo answers: tests may change it
   return new Promise((r) => srv.listen(port, host, () => r(srv)));
 }

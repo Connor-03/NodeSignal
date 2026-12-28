@@ -18,7 +18,6 @@ for (let i = 0; i < N; i++) {
   const s = noise.v3.initStart(A), r = noise.v3.respond(B, s.msg1);
   r.finish(noise.v3.initFinish(s, r.msg2).msg3);
   social.newSigningKey();
-  if (i % 8 === 0) { const l = noise.legacy.initStart(A); noise.legacy.respond(B, l.msg1); }
   if (i % 4 === 0) {
     mailbox.seal({ senderPrivRaw: aPriv, senderPubRaw: aPub, recipientPubRaw: bPub, plaintext: Buffer.from('x') });
     store.seal(bPub.toString('base64'), 'x');

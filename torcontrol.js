@@ -12,7 +12,7 @@
 //
 // Spoken (Tor control protocol, https://spec.torproject.org/control-spec/):
 //   PROTOCOLINFO 1, AUTHCHALLENGE SAFECOOKIE, AUTHENTICATE (NULL, SAFECOOKIE,
-//   COOKIE, HASHEDPASSWORD), ADD_ONION with ED25519-V3 keys (v3 onions).
+//   HASHEDPASSWORD), ADD_ONION with ED25519-V3 keys (v3 onions).
 //   Replies: mid lines "250-", data lines "250+KEY=" with a dot-terminated
 //   block, end line "250 ". Asynchronous events (650) are skipped.
 //
@@ -26,10 +26,15 @@
 //   · the onion key it returns is the onion address's identity: whoever reads
 //     it can run the same address. The caller stores it; this module never
 //     logs it and keeps it out of error messages.
-//   · plain COOKIE authentication sends the cookie itself to whatever answers
-//     on that port. It is used only when Tor does not offer SAFECOOKIE (Tor
-//     before 0.2.3.13). SAFECOOKIE first makes the other side prove it knows
-//     the cookie, and is refused outright if it cannot.
+//   · plain COOKIE authentication is not spoken: it sends the cookie itself to
+//     whatever answers on that port, and whatever answers also names the file.
+//     Something posing as Tor could name the real Tor's cookie file and be
+//     handed control of it. Every Tor that can run a v3 onion offers
+//     SAFECOOKIE beside COOKIE (since 0.2.3.13), which first makes the other
+//     side prove it knows the cookie, and is refused outright if it cannot.
+//     That proof does not stop a program in the middle that can reach the real
+//     Tor and pass the messages on: a control socket with file permissions
+//     does, a TCP control port does not.
 //   · NULL authentication means any local program can control this Tor. That
 //     is Tor's configuration, not ours; it is accepted and logged.
 //   · no v2 onions (RSA1024), no client authorization, no SETEVENTS.
@@ -366,7 +371,7 @@ async function safeCookie(ctl, cookie) {
   await expectOk(ctl, 'AUTHENTICATE ' + clientHash, 'SAFECOOKIE', [clientHash]);
 }
 
-// Preference: NULL, SAFECOOKIE, COOKIE, HASHEDPASSWORD. When the cookie cannot
+// Preference: NULL, SAFECOOKIE, HASHEDPASSWORD. When the cookie cannot
 // be read and Tor also takes a password that the operator configured, the
 // password is used instead (nothing has been sent yet at that point). A failed
 // SAFECOOKIE proof never falls back: an impostor must not get the password.
@@ -387,18 +392,10 @@ async function authenticate(ctl, { password } = {}) {
     await expectOk(ctl, 'AUTHENTICATE', 'NULL', []);
     return 'NULL';
   }
-  const cookieMethod = methods.includes('SAFECOOKIE') ? 'SAFECOOKIE' : methods.includes('COOKIE') ? 'COOKIE' : null;
-  if (cookieMethod) {
+  if (methods.includes('SAFECOOKIE')) {
     let cookie = null;
     try { cookie = await readCookie(kv.COOKIEFILE); } catch (e) { if (!(takesPassword && havePassword)) throw e; }
-    if (cookie) {
-      if (cookieMethod === 'SAFECOOKIE') await safeCookie(ctl, cookie);
-      else {
-        const hex = cookie.toString('hex').toUpperCase();
-        await expectOk(ctl, 'AUTHENTICATE ' + hex, 'COOKIE', [hex, hex.toLowerCase()]);
-      }
-      return cookieMethod;
-    }
+    if (cookie) { await safeCookie(ctl, cookie); return 'SAFECOOKIE'; }
   }
   if (takesPassword) {
     if (!havePassword) throw new Error(`Tor at ${where} asks for its control password (HashedControlPassword) and NodeSignal has none configured`);
@@ -407,6 +404,7 @@ async function authenticate(ctl, { password } = {}) {
     await expectOk(ctl, 'AUTHENTICATE ' + q, 'HASHEDPASSWORD', [password, q]);
     return 'HASHEDPASSWORD';
   }
+  if (methods.includes('COOKIE')) throw new Error(`Tor at ${where} offers COOKIE authentication without SAFECOOKIE: NodeSignal does not send Tor's cookie to a program that has not proved it is Tor`);
   throw new Error(`Tor at ${where} offers no authentication method NodeSignal supports (offered: ${clean(methods.join(',')) || 'none'})`);
 }
 

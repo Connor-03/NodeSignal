@@ -166,13 +166,15 @@ async function importBackupAsync(text, passphrase) {
 /* What an identity backup holds, built the same way by the daemon (console
    button) and by the CLI (nodesignal backup): the keys and who you know.
    Not message history: that stays on the machine (sealed, if a history
-   passphrase is set). state is state.json's content, socialJson is
-   social.json's (or null). */
+   passphrase is set). A contact is one the operator added or wrote to; that
+   includes peers known by key only ("tor:<fingerprint>" and the like, with
+   the address to call them in onion or addr). state is state.json's content,
+   socialJson is social.json's (or null). */
 function buildPayload(state, socialJson, { nick = '' } = {}) {
   const contacts = Object.values((state && state.contacts) || {})
-    .filter((c) => c && !c.inbound && !c.auto && typeof c.host === 'string' && !/^(tor|mbox|peer):/.test(c.host))
+    .filter((c) => c && !c.inbound && !c.auto && typeof c.host === 'string')
     .map((c) => ({ host: c.host, port: c.port, nick: c.nick || '', peerFp: c.peerFp || null, peerPub: c.peerPub || null,
-      signPub: c.signPub || null, skp: c.skp || null, onion: c.onion || null, mailboxes: c.mailboxes || [], established: !!c.established, hidden: !!c.hidden }));
+      signPub: c.signPub || null, skp: c.skp || null, onion: c.onion || null, addr: c.addr || undefined, mailboxes: c.mailboxes || [], established: !!c.established, hidden: !!c.hidden }));
   const rooms = ((socialJson && socialJson.rooms) || []).filter((r) => r && r.joined && r.def).map((r) => ({ def: r.def, members: r.members || [] }));
   return {
     kind: 'nodesignal-identity', v: 1, at: Date.now(), nick,
@@ -184,7 +186,12 @@ function buildPayload(state, socialJson, { nick = '' } = {}) {
 }
 /* Merge a backup into a state.json (and social.json): the keys are replaced,
    contacts and follows are added to what is there, history is kept. Returns
-   { state, social, added } without writing anything. */
+   { state, social, added } without writing anything.
+   A contact that is here already (a peer that called before the restore gets
+   a record of its own) keeps its history and takes what the backup knows. It
+   never takes another key: when both name one and they differ, the one here
+   stays and the backup's is held as pendingFp, so the console shows both
+   fingerprints and the operator decides. */
 function mergePayload(state, socialJson, p) {
   if (!p || p.kind !== 'nodesignal-identity' || !p.identity || !p.identity.priv || !p.identity.pub) {
     const e = new Error('this backup does not hold a NodeSignal identity'); e.code = 'DAMAGED'; throw e;
@@ -197,10 +204,25 @@ function mergePayload(state, socialJson, p) {
   let added = 0;
   for (const c of p.contacts || []) {
     // own keys only, and never a name that means something to every object
-    if (!c || typeof c.host !== 'string' || ['__proto__', 'constructor', 'prototype'].includes(c.host)
-      || Object.prototype.hasOwnProperty.call(st.contacts, c.host)) continue;
+    if (!c || typeof c.host !== 'string' || ['__proto__', 'constructor', 'prototype'].includes(c.host)) continue;
+    if (Object.prototype.hasOwnProperty.call(st.contacts, c.host)) {
+      const have = Object.assign({}, st.contacts[c.host]);       // the caller's record is not touched
+      st.contacts[c.host] = have;
+      if (have.peerFp && c.peerFp && have.peerFp !== c.peerFp) {
+        if (!have.pendingFp) have.pendingFp = { got: c.peerFp, at: Date.now() };
+        continue;
+      }
+      if (!have.peerFp && c.peerFp) { have.peerFp = c.peerFp; have.pinnedBy = 'backup'; }
+      if (!have.signPub && c.signPub) { have.signPub = c.signPub; have.skp = c.skp || undefined; }
+      for (const k of ['nick', 'port', 'peerPub', 'onion', 'addr']) if (!have[k] && c[k]) have[k] = c[k];
+      if (!(have.mailboxes && have.mailboxes.length)) have.mailboxes = c.mailboxes || [];
+      if (c.established) have.established = true;
+      delete have.inbound; delete have.auto;                     // the operator's contact again, not a stranger
+      if (!c.hidden) delete have.hidden;
+      continue;
+    }
     st.contacts[c.host] = { host: c.host, port: c.port || 8788, nick: c.nick || '', msgs: [], unread: 0, lastSeen: 0, peerInfo: null,
-      peerFp: c.peerFp || undefined, peerPub: c.peerPub || undefined, signPub: c.signPub || undefined, skp: c.skp || undefined, onion: c.onion || undefined,
+      peerFp: c.peerFp || undefined, peerPub: c.peerPub || undefined, signPub: c.signPub || undefined, skp: c.skp || undefined, onion: c.onion || undefined, addr: c.addr || undefined,
       mailboxes: c.mailboxes || [], established: !!c.established, hidden: !!c.hidden || undefined, pinnedBy: 'backup' };
     added++;
   }

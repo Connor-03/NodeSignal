@@ -44,7 +44,7 @@ Double-clicking nodesignald.js opens an error about "JScript"
 BITCOIN RPC
 -----------------------------------------------------------------------
 
-Banner says "Bitcoin RPC not connected" / the peer map is empty
+Banner says "Your Bitcoin node is not connected" / the peer map is empty
     The daemon cannot log in to your node. Check the log:
         Linux:    journalctl -u nodesignal -n 40 --no-pager
         Windows:  %LOCALAPPDATA%\NodeSignal\nodesignal.log
@@ -86,17 +86,45 @@ Pruned node
 MESSAGING
 -----------------------------------------------------------------------
 
-"not delivered yet, retrying"
+"not delivered yet, next try ..."
     Your daemon could not reach theirs and is holding the message. It
     retries (30s at first, then up to hourly) for 7 days, 1 day if you
     have never reached them, and sends it the moment they connect to
-    you. The bubble shows the last reason. "retry now" tries
+    you. The bubble shows the last reason. "Try now" tries
     immediately; "cancel" gives up on that message.
+
+"sealed at <relay> until they collect it"
+    They were not reachable, so your daemon left the message at the relay
+    they use. It turns to "delivered" once their daemon has collected it.
+    Someone you never talked to confirms only once they answer. A relay
+    keeps mail for 7 days; after that the message says that nothing came
+    back to say it was read.
+
+"waiting for your Bitcoin node to answer once"
+    NodeSignal has never heard from your node, so it cannot tell whether
+    the node hides its address behind a proxy or Tor, and calls no public
+    address until it can. Fix the connection to the node first (see
+    "Bitcoin RPC" above; most often the node needs one restart after
+    setup).
+    Onion, Tailscale and local addresses are not affected.
+
+The Bitcoin node does not start after "advertise on" (NodeSignal 1.4.0)
+    bitcoind reports: User Agent comment (nodesignal:...) contains unsafe
+    characters. Delete the uacomment=nodesignal:... line from bitcoin.conf
+    and start the node. With 1.5 or later, turn it on again:
+        Linux, on the node:   sudo nodesignal advertise on
+
+"This operator runs NodeSignal", but a peer that says so does not answer
+    The note in a user agent is the peer's own word. Its daemon may be
+    off, on another port, or not reachable from you (only port 8788 of the
+    address, or the onion it names, is tried). Your daemon tries again on
+    its own, less and less often.
 
 "connection closed during the handshake"
     Something on their port hung up during the handshake. Usually an
-    old daemon (v1.2 and earlier hang up on the new handshake; v1.3
-    falls back automatically), or a different program on that port.
+    old daemon (v1.2 and earlier speak another handshake, which 1.5 no
+    longer does: they need to upgrade), or a different program on that
+    port.
 
 "timeout: is nodesignald running and reachable"
     Nothing is listening on the other side's peer port (8788).
@@ -136,7 +164,7 @@ Forgot the history passphrase
 Router port mapping says "failed"
     Your router has UPnP and NAT-PMP switched off, or you are behind a
     second NAT (a carrier-grade NAT, or a modem plus your own router).
-    The Status panel shows which. Turn on UPnP in the router, use
+    The Status page shows which. Turn on UPnP in the router, use
     Tailscale or Tor instead, or rely on the other operator being
     reachable: only one of you needs to be.
 
@@ -179,6 +207,14 @@ Asks for a token you do not have
     Linux package: sudo nodesignal web-token shows it (on the node).
     From source, it is in nodesignal-config.json as "web-token". To
     remove the requirement: nodesignal web-token off.
+
+The sign-in page is refused in Chrome or Edge (1.4.0)
+    A fault in 1.4.0. Upgrade to 1.5 or later.
+
+"NodeSignal cannot write to its folder"
+    The disk is full, or the folder's permissions changed. New messages
+    are kept in memory and written as soon as it works again; a restart
+    before that would lose them. Free some space first.
 
 Port already in use
     Another program has it. Change "web-port" or "peer-port" in

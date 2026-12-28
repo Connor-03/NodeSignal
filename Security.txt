@@ -35,13 +35,12 @@ it computes exactly what the Noise specification says. That proves the
 handshake math, not the rest of the daemon; nobody outside the project
 has reviewed it yet.
 
-v1.3 still answers the older v1.2 handshake for one release, so
-operators who have not upgraded can still reach you. It will be removed
-in the next release.
+The older v1.2 handshake, which was not Noise, is gone since 1.5. An
+operator still on v1.2 has to upgrade to reach you.
 
   · Each daemon has a persistent identity keypair, created on first run
     and stored in state.json. Its fingerprint appears in the boot log
-    and in the web interface Status panel.
+    and on the web interface's Status page.
   · Each session mixes in fresh ephemeral keys, so stealing an identity
     key later cannot decrypt traffic already captured (forward secrecy).
   · Both sides prove they hold their identity key, so a man in the
@@ -55,7 +54,7 @@ There is no PIN any more. PINs were guessable and shared a fixed salt.
 If a peer legitimately reinstalls, their key changes and you will see a
 mismatch. The conversation shows a review card with the pinned and the
 presented fingerprint. Ask the operator, over another channel you
-trust, to read you the fingerprint in their Status panel. Only if it
+trust, to read you the fingerprint on their Status page. Only if it
 matches, choose "Accept new key". Messages waiting for them are then
 delivered.
 
@@ -107,7 +106,12 @@ From another computer, use an SSH tunnel that keeps the port number:
 ssh -L 8789:127.0.0.1:8789 <you>@<node>. Programs running as any user
 on the node itself can still reach the console; the web login token
 ("web-token", set by the Linux setup, optional on Windows) is the
-defence against them.
+defence against them. Signing in gives your browser an address of its
+own for the console (/s/<random>/). The cookie is sent only there, and
+neither the address nor the cookie opens anything alone.
+
+Never put port 8789 on an onion address or behind a reverse proxy: a
+remote client can claim to be localhost (see TorSetupGuide.txt).
 
 
 -----------------------------------------------------------------------
@@ -175,9 +179,22 @@ Two opt-in features, both off by default, trade privacy for reach:
                 Never needed on Tailscale or Tor.
 
   Advertising   `nodesignal advertise on` adds uacomment=nodesignal to
-                bitcoin.conf, so your node's user agent tells every peer
-                you run NodeSignal. That is how other operators find you,
-                and also how anyone connected to your node learns it.
+                bitcoin.conf (nodesignal@<onion> with an onion address),
+                so your node's user agent tells every peer you run
+                NodeSignal. That is how other operators find you, and
+                also how anyone connected to your node learns it. While
+                it is on, your daemon also calls the peers that say the
+                same: they learn your NodeSignal name and key, and that
+                it runs at the address you call from. The Status page
+                can turn those calls off.
+
+A node behind a proxy (proxy= or onlynet=onion in bitcoin.conf) keeps
+NodeSignal behind the same proxy, for every call to a public address.
+
+A relay (a contact's daemon that holds mail for you, "mailbox" in the
+config) cannot read what it holds. It sees that mail is for you, when it
+arrives and its rounded size. The sender leaves it under a key used once;
+the relay still sees the sender's IP address unless Tor is used.
 
 
 -----------------------------------------------------------------------
@@ -193,7 +210,9 @@ Stated plainly, because you should know before trusting it:
     Tor.
   · Content is encrypted; metadata is not. Who you talk to, when, and
     how often is visible to anyone positioned to watch.
+  · A relay you use, or leave mail at, sees who gets mail and when.
   · Every identity claim a peer makes about its node is self-declared.
+    That includes "I run NodeSignal": the daemon shows which ones answer.
     The 8333 handshake proves something at that address speaks the
     Bitcoin protocol and claims a given user agent. Nothing more.
 
@@ -220,9 +239,11 @@ Red banner about an identity mismatch
     or keep the old key.
 
 Unexpected contacts appearing
-    Anyone who completes a handshake with your daemon becomes a contact.
-    Remove them, and consider moving to Tor or Tailscale so strangers
-    cannot reach your peer port at all.
+    Anyone who can reach your peer port can write to you. The console
+    marks them ("Someone new wrote to you"), your daemon does not call
+    them until you answer or add them, and together they keep at most
+    2 MB of text. Remove them one by one, or all at once on the Status
+    page. On Tailscale, strangers cannot reach your peer port at all.
 
 Suspected compromise
     Stop the daemon, move state.json aside (it holds your identity key

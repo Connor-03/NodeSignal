@@ -313,7 +313,9 @@ function scheduleSelfDelete(exe, dir) {
    which ends the supervisor and the daemon together. Elsewhere it sends
    SIGTERM to the supervisor, which forwards SIGTERM to the daemon, waits for
    it and exits 0. Either way the daemon pid file is checked afterwards and a
-   daemon left behind is ended too. The daemon also guards itself: its stdin
+   daemon left behind is ended too. "upgrade" ends them one by one instead
+   (no /T): an in-app update is started by the daemon, so it is part of that
+   tree and would end itself. The daemon also guards itself: its stdin
    is a pipe from the supervisor, and when that closes (the supervisor died,
    or was ended without /T) it shuts down cleanly instead of running on
    unsupervised. */
@@ -332,7 +334,7 @@ async function waitGone(pid, ms) {
   for (let t = 0; t < ms && processImage(pid); t += 250) await sleep(250);
   return !processImage(pid);
 }
-async function stopRunning(L, quiet = false) {
+async function stopRunning(L, quiet = false, { tree = true } = {}) {
   const sup = readPid(L);
   const kid = readPidFile(daemonPidPath(L));
   let stopped = false;
@@ -340,7 +342,7 @@ async function stopRunning(L, quiet = false) {
   // supervisor, the daemon itself; ending it works the same way)
   if (isOurs(L, sup)) {
     if (!quiet) say(`  Stopping the running NodeSignal (pid ${sup})...`);
-    killPid(sup, { tree: true });
+    killPid(sup, { tree });
     if (!(await waitGone(sup, 15000)) && !IS_WIN) { killPid(sup, { hard: true }); await waitGone(sup, 3000); }
     stopped = true;
   }
@@ -592,17 +594,29 @@ function extractFiles(appDir) {
   const missing = core.missingFiles(appDir, MANIFEST.files);
   if (missing.length) throw new Error('files missing after extraction: ' + missing.join(', '));
 }
-async function copySelf(L) {
+// This program into L.exe, in two steps: a complete copy beside it first (on a
+// full disk that is what fails, and the installed program stays as it was),
+// then swapSelf puts it in place.
+async function copySelf(L) { stageSelf(L); await swapSelf(L); }
+const stagedExe = (L) => L.exe + '.new';
+function stageSelf(L) {
   if (!IN_SEA || core.samePath(process.execPath, L.exe)) return;
   for (const f of fs.readdirSync(L.root)) if (/^nodesignal\.exe\.old-/.test(f)) { try { fs.unlinkSync(path.join(L.root, f)); } catch { } }
+  const fresh = stagedExe(L);
+  try { fs.copyFileSync(process.execPath, fresh); if (!IS_WIN) fs.chmodSync(fresh, 0o755); }
+  catch (e) { try { fs.unlinkSync(fresh); } catch { } throw e; }
+}
+async function swapSelf(L) {
+  const fresh = stagedExe(L);
+  if (!IN_SEA || !fs.existsSync(fresh)) return;
   for (let i = 0; i < 20; i++) {
-    try { fs.copyFileSync(process.execPath, L.exe); if (!IS_WIN) fs.chmodSync(L.exe, 0o755); return; }
+    try { fs.renameSync(fresh, L.exe); return; }
     catch (e) {
       if (i === 19) {
-        // still locked: move it aside (allowed for a running exe) and copy
+        // still locked: move it aside (allowed for a running exe)
         const aside = `${L.exe}.old-${Date.now()}`;
         fs.renameSync(L.exe, aside);
-        fs.copyFileSync(process.execPath, L.exe);
+        try { fs.renameSync(fresh, L.exe); } catch (e2) { fs.renameSync(aside, L.exe); throw e2; }
         return;
       }
       await sleep(250);
@@ -917,7 +931,8 @@ async function cmdInstall(L) {
   section(3, 'Optional, off unless you say yes');
   let advertise = false;
   const ua = confPath ? core.uaCommentState(confPath) : { on: false };
-  if (ua.on) ok('Your node already advertises NodeSignal', 'uacomment=nodesignal. Undo: nodesignal.exe advertise off');
+  if (ua.broken) warn(`bitcoin.conf has uacomment=${ua.value}: Bitcoin does not start with ":" in it. Say yes below to replace it, or remove that line.`);
+  if (ua.on && !ua.broken) ok('Your node already advertises NodeSignal', 'uacomment=nodesignal. Undo: nodesignal.exe advertise off');
   else if (confPath && !ua.unreadable) {
     say('');
     for (const l of core.OPT_IN_TEXT.advertise.slice(1)) note(l);
@@ -1007,11 +1022,22 @@ async function cmdUpgrade(L) {
   if (!installedOk(L)) return 1;
   redirectOutput(L.log, { fatalMonitor: true });
   say(`---- upgrading to NodeSignal ${VERSION}, ${new Date().toISOString()} ----`);
-  await stopRunning(L, true);
-  extractFiles(L.app);
-  await copySelf(L);
+  try { stageSelf(L); }   // most of the disk space, before anything is stopped
+  catch (e) { say(`upgrade: NodeSignal ${VERSION} was not installed (${e.message}); nothing was changed`); return 1; }
+  await stopRunning(L, true, { tree: false });   // see process control: this process is in the tree
+  let failed = null;
+  try {
+    extractFiles(L.app);
+    await swapSelf(L);
+    if (IS_WIN && !L.custom) registerUninstallEntry(L);   // the version Settings > Apps shows
+  } catch (e) {
+    failed = e;
+    try { fs.unlinkSync(stagedExe(L)); } catch { }
+    say(`upgrade: NodeSignal ${VERSION} was not installed (${e.message}); starting NodeSignal again`);
+  }
   startDetached(L);
   const h = await core.waitForHealth(portOf(L), { timeoutMs: 30000 });
+  if (failed) return 1;
   say(h ? `upgrade: NodeSignal ${VERSION} is running` : `upgrade: NodeSignal ${VERSION} is installed but did not answer; it starts at the next sign-in`);
   return h ? 0 : 1;
 }
@@ -1032,7 +1058,9 @@ async function cmdUninstall(L, args) {
     const confPath = det.confPath;
     // NodeSignal's RPC login: always removed on --purge, offered otherwise
     const rpcConf = core.readRpcRecord(L.config) || confPath;
-    if (rpcConf && core.rpcAccessState(rpcConf).on) {
+    const rpc = rpcConf ? core.rpcAccessState(rpcConf) : { on: false };
+    if (rpc.byHand) note(`${rpcConf} has NodeSignal lines that were added by hand (rpcauth, rpcwhitelist for user nodesignal); remove those by hand.`);
+    else if (rpc.on) {
       if (purge || (P.tty && await P.askYesNo(`Remove NodeSignal's RPC login (rpcauth, rpcwhitelist) from ${rpcConf}?`, true))) {
         core.setRpcAccess(rpcConf, null);
         try { fs.unlinkSync(core.rpcRecordPath(L.config)); } catch { }

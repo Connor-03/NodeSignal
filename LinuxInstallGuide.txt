@@ -125,14 +125,21 @@ Advertise NodeSignal in your node's user agent. Linux, on the node:
 
     sudo nodesignal advertise on
 
-This adds "uacomment=nodesignal" to bitcoin.conf (a one-time backup is
-kept as bitcoin.conf.nodesignal-backup, beside the real file). It is PUBLIC: every peer your
-node connects to will see it. It takes effect after you restart your
+This adds "uacomment=nodesignal" to bitcoin.conf, or
+"uacomment=nodesignal@<onion>" when NodeSignal has an onion address (a
+one-time backup is kept as bitcoin.conf.nodesignal-backup, beside the
+real file). It is PUBLIC: every peer your node connects to will see it.
+While it is on, your daemon also calls the peers that say the same, to
+see which of them answer (Status page, "Calling peers"). It takes effect after you restart your
 node; NodeSignal never restarts it for you. Linux, on the node:
 
     sudo systemctl restart bitcoind        (or however you run it)
 
 Undo with:  sudo nodesignal advertise off
+
+If you turned it on with 1.4.0, run "sudo nodesignal advertise on" again
+BEFORE you restart the node. 1.4.0 wrote the onion after a colon, and
+bitcoind does not start with a colon there.
 
 Router port mapping. Linux, on the node:
 
@@ -203,7 +210,7 @@ other accounts on the node (a game server, a web server) can reach
     sudo nodesignal web-token off      no login (only if you are the only
                                        account on this machine)
 
-Upgrades keep your choice.
+Upgrades keep your choice. Sign out on the console's Status page.
 
 
 -----------------------------------------------------------------------

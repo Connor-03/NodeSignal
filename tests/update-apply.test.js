@@ -93,6 +93,23 @@ t('the request and the manifest must name the same version', () => {
   assert.match(apply().result.error, /is for 1\.5\.0/);
 });
 
+/* Root cause: the .deb of a pre-release said "Version: 1.5.0-rc.1", which
+   dpkg sorts after 1.5.0, so apt-get refused the final release as a
+   downgrade. In the .deb "-" is "~" now; the manifest and VERSION keep "-". */
+t('a pre-release package sorts before its release, and is accepted under its own name', () => {
+  const line = /^DEB_VERSION=.*$/m.exec(fs.readFileSync(path.join(ROOT, 'packaging', 'deb', 'build-deb.sh'), 'utf8'))[0];
+  const debVersion = (v) => execFileSync('bash', ['-c', `${line}\nprintf %s "$DEB_VERSION"`], { encoding: 'utf8', env: Object.assign({}, process.env, { VERSION: v }) });
+  assert.strictEqual(debVersion('1.5.0'), '1.5.0');
+  const rc = debVersion('1.5.0-rc.1');
+  execFileSync('dpkg', ['--compare-versions', '1.5.0', 'gt', rc]);
+  execFileSync('dpkg', ['--compare-versions', rc, 'gt', '1.4.0']);
+  stage({ version: '1.5.0-rc.1', pkgBytes: deb('nodesignal', rc) });
+  const r = apply();
+  assert.strictEqual(r.code, 0, r.out);
+  stage({ version: '1.5.0-rc.1', pkgBytes: deb('nodesignal', '1.5.0') });
+  assert.match(apply().result.error, /not nodesignal 1\.5\.0-rc\.1/);
+});
+
 t('a signed package that is not nodesignal is refused', () => {
   stage({ pkgBytes: deb('something-else', '1.5.0') });
   assert.match(apply().result.error, /not nodesignal 1\.5\.0/);

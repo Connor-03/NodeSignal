@@ -83,6 +83,18 @@ function nodesignalUids(ctx, root = '') {
   return out;
 }
 
+// --bitcoin-conf as a full path. It is recorded for later runs, and those
+// start in another folder (an upgrade's setup runs in /).
+function confOption(argv) {
+  const v = optValue(argv, 'bitcoin-conf');
+  return v ? path.resolve(v) : '';
+}
+// The bitcoin.conf that holds NodeSignal's RPC login, while it is still there.
+function recordedConf(ctx) {
+  const f = ctx.core.readRpcRecord(ctx.cfgPath);
+  return f && fs.existsSync(f) ? f : '';
+}
+
 /* ------------------------------------------------------------ status */
 async function cmdStatus(ctx) {
   const { core, cfg, cfgPath, cfgError } = ctx;
@@ -112,11 +124,12 @@ async function cmdStatus(ctx) {
   if (h.fingerprint) say(`Identity: ${p('fingerprint')}`);
   say(`Login   : ${h.authRequired ? 'token required (show it: ' + (IS_WIN ? 'nodesignal.exe' : 'sudo nodesignal') + ' web-token)' : 'open (no token): every account on this machine can use the console'}`);
   try {
-    const det = await core.detectBitcoinNode();
-    if (det.confPath) {
-      const ua = core.uaCommentState(det.confPath);
-      if (ua.unreadable) say(`Advertise: unknown (cannot read ${det.confPath}: ${ua.unreadable})`);
-      else say(`Advertise: ${ua.on ? 'on' : 'off'} (uacomment in ${det.confPath})`);
+    const confPath = recordedConf(ctx) || (await core.detectBitcoinNode()).confPath;
+    if (confPath) {
+      const ua = core.uaCommentState(confPath);
+      if (ua.unreadable) say(`Advertise: unknown (cannot read ${confPath}: ${ua.unreadable})`);
+      else say(`Advertise: ${ua.on ? 'on' : 'off'} (uacomment in ${confPath})`);
+      if (ua.broken) say(`          bitcoind will not start with "uacomment=${ua.value}": ":" is not allowed there. Run "nodesignal advertise on" again (or off).`);
     }
   } catch { }
   return 0;
@@ -133,10 +146,12 @@ function fmtUptime(s) {
 async function cmdAdvertise(ctx, onOff) {
   const { core } = ctx;
   if (onOff !== 'on' && onOff !== 'off') { say('usage: nodesignal advertise on|off'); return 2; }
-  const det = await core.detectBitcoinNode();
-  const confPath = optValue(ctx.argv, 'bitcoin-conf') || det.confPath || (det.datadir ? path.join(det.datadir, 'bitcoin.conf') : null);
+  const known = confOption(ctx.argv) || recordedConf(ctx);
+  const det = await core.detectBitcoinNode(known ? { confPath: known } : {});
+  const confPath = known || core.nodeConfPath(det);
   if (!confPath) {
-    say('No Bitcoin node data directory or bitcoin.conf was found on this machine.');
+    say(det.ambiguous ? 'More than one account has a Bitcoin node on this machine, and NodeSignal cannot tell which one is yours.'
+      : 'No Bitcoin node data directory or bitcoin.conf was found on this machine.');
     say('Point at the file: nodesignal advertise ' + onOff + ' --bitcoin-conf /path/to/bitcoin.conf');
     return 1;
   }
@@ -145,7 +160,7 @@ async function cmdAdvertise(ctx, onOff) {
   // taken from /health only when what answers there is NodeSignal's (Linux:
   // the listening socket belongs to its account, checked before and after
   // asking), never from another account's program sitting on the port.
-  let value = 'nodesignal';
+  let value = core.uaCommentFor('', ctx.cfg['peer-port']);
   if (onOff === 'on') {
     const port = Number(ctx.cfg['web-port']) || 8789;
     const root = optValue(ctx.argv, 'root') || process.env.NODESIGNAL_TEST_ROOT || '';
@@ -154,7 +169,7 @@ async function cmdAdvertise(ctx, onOff) {
     const h = await core.httpGetJson(`http://127.0.0.1:${port}/health`, 3000);
     if (h.ok && h.json && h.json.onion) {
       const after = before.ok ? check() : before;
-      if (after.ok) value = core.uaCommentFor(h.json.onion);
+      if (after.ok) value = core.uaCommentFor(h.json.onion, h.json.peerPort);
       else {
         say(after.other ? `Something other than NodeSignal answers on 127.0.0.1:${port} (${after.why}), so the onion address it gave was not used.`
           : `Could not tell whether NodeSignal is what answers on 127.0.0.1:${port} (${after.why}), so the onion address it gave was not used.`);
@@ -176,8 +191,8 @@ async function cmdAdvertise(ctx, onOff) {
     say('');
     say('Restart your Bitcoin node for this to take effect. NodeSignal does not do it for you.');
     say(IS_WIN ? 'Close Bitcoin Core or Knots and start it again.' : 'For example: sudo systemctl restart bitcoind');
-    if (onOff === 'on') say(`Every peer your node connects to will see "${value}" in its user agent${value !== 'nodesignal' ? ', including your NodeSignal onion address' : ''}.`);
-    if (onOff === 'on' && value === 'nodesignal') say('NodeSignal has no onion address yet (is Tor running?). Run this again once it does, to add it.');
+    if (onOff === 'on') say(`Every peer your node connects to will see "${value}" in its user agent${/@[a-z2-7]{56}/.test(value) ? ', including your NodeSignal onion address' : ''}.`);
+    if (onOff === 'on' && !/@[a-z2-7]{56}/.test(value)) say('NodeSignal has no onion address yet (is Tor running?). Run this again once it does, to add it.');
   }
   if (r.inSection) say(`Note: a uacomment=nodesignal line inside a [section] of ${confPath} was left as it is.`);
   return 0;
@@ -482,17 +497,24 @@ function installedVersion() { try { return fs.readFileSync(path.join(__dirname, 
 async function cmdUpdate(ctx, sub) {
   const updater = loadSibling('updater.js');
   if (sub && sub !== 'install') { say('usage: nodesignal update [install]'); return 2; }
+  // Only the .deb and the .exe carry a VERSION file. Putting the .deb over a
+  // copy that install-node.sh made would leave two installs in one folder.
+  const fromSource = !IS_WIN && !fs.existsSync(path.join(__dirname, 'VERSION'));
+  const bySource = 'This copy was installed from source: update it with git pull in the repository folder, then run its installer again (Linux, on the node: ./install-node.sh).';
+  if (sub === 'install' && fromSource) { say(bySource); return 1; }
   const current = ctx.version || installedVersion();
   say(`This version: ${current}. Asking GitHub Releases...`);
   const keys = updater.loadTrustedKeys(path.join(__dirname, 'release-keys.json'));
-  const r = await updater.checkLatest({ currentVersion: current, trustedKeys: keys });
+  // the repository the daemon asks too ("update-repo" in the config)
+  const r = await updater.checkLatest({ repo: ctx.cfg['update-repo'] || undefined, currentVersion: current, trustedKeys: keys });
   if (!r.available) { say(r.error ? `Could not tell: ${r.error}` : 'Up to date.'); return r.error ? 1 : 0; }
   say(`NodeSignal ${r.version} is available${r.published ? ` (published ${String(r.published).slice(0, 10)})` : ''}.`);
   say(r.verified ? 'Its release manifest is signed with a NodeSignal release key this copy trusts.'
     : 'It is NOT signed with a release key this copy trusts' + (r.error ? ` (${r.error})` : '') + ': install it by hand.');
   if (r.page) say(`Release page: ${r.page}`);
   if (sub !== 'install') {
-    if (r.verified) say(IS_WIN ? 'Install it from the console (status panel, Updates).' : 'Install it: sudo nodesignal update install   (or from the console)');
+    if (fromSource) say(bySource);
+    else if (r.verified) say(IS_WIN ? 'Install it from the console (status panel, Updates).' : 'Install it: sudo nodesignal update install   (or from the console)');
     return 0;
   }
   if (IS_WIN) { say('On Windows, install it from the console (status panel, Updates).'); return 1; }
@@ -607,7 +629,9 @@ async function installPackage(deb, version, f) {
   if (buf.length !== f.size || sha !== f.sha256) return fail('refused: the package does not match the signed manifest');
   let fields;
   try { fields = execFileSync('dpkg-deb', ['-f', deb, 'Package', 'Version'], { encoding: 'utf8' }); } catch (e) { return fail('refused: not a readable package: ' + e.message); }
-  if (!/^Package: nodesignal$/m.test(fields) || !new RegExp('^Version: ' + version.replace(/[.+~-]/g, '\\$&') + '$', 'm').test(fields)) return fail('refused: the package is not nodesignal ' + version);
+  // 1.5.0-rc.1 is 1.5.0~rc.1 in a .deb: dpkg sorts "-rc.1" after 1.5.0 (build-deb.sh)
+  const debVersion = (/^Version: (.*)$/m.exec(fields) || [])[1];
+  if (!/^Package: nodesignal$/m.test(fields) || (debVersion !== version && debVersion !== version.replace(/-/g, '~'))) return fail('refused: the package is not nodesignal ' + version);
   say(`Installing NodeSignal ${version} (signature, version, size and SHA-256 checked)...`);
   if (process.env.NODESIGNAL_UPDATE_DRY_RUN === '1') { say('dry run: not installing'); return 0; }
   const env = Object.assign({}, process.env, { DEBIAN_FRONTEND: 'noninteractive' });
@@ -628,7 +652,7 @@ async function installPackage(deb, version, f) {
 function agentBrief(ctx, { installer = null } = {}) {
   const version = ctx.version || installedVersion();
   const kind = installer ? `not yet: the installer is ${installer}; check it, then run it (answers can be piped, see the guide)`
-    : IS_WIN ? 'Windows (NodeSignal-Setup-windows-x64.exe)' : (__dirname === '/opt/nodesignal' ? 'Linux .deb package' : 'from source');
+    : IS_WIN ? 'Windows (NodeSignal-Setup-windows-x64.exe)' : (__dirname === '/opt/nodesignal' && fs.existsSync(path.join(__dirname, 'VERSION')) ? 'Linux .deb package' : 'from source');
   const prog = installer ? '(after install) ' + path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'NodeSignal', 'app')
     : IS_WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'NodeSignal', 'app') : __dirname;
   const tag = /^\d+\.\d+\.\d+/.test(version) ? 'v' + version : 'main';
@@ -667,7 +691,11 @@ async function cmdAgentBrief(ctx) {
   for (const l of AGENT_WARNING) say(l);
   say('');
   if (file) {
-    fs.writeFileSync(file, text, { mode: 0o600 });
+    // often run with sudo: never through a link, nor over a device
+    let st = null;
+    try { st = fs.lstatSync(file); } catch { }
+    if (st && !st.isFile()) { say(`${file} is not a plain file (a link?); pick another name.`); return 1; }
+    try { ctx.core.replaceFileSync(file, text); } catch (e) { say(`Could not write ${file}: ${e.code || e.message}`); return 1; }
     say(`Wrote the brief to ${file}. Give it to your agent, for example:`);
     say(`  claude "Read ${file} and do what it says"`);
     say(`  codex "Read ${file} and do what it says"`);
@@ -746,7 +774,18 @@ async function cmdSetup(ctx) {
   if (!root && !isRoot()) { say('nodesignal setup must run as root: sudo nodesignal setup'); return 1; }
 
   const cfgPath = optValue(argv, 'config') || DEB_CONFIG;
-  const det = await core.detectBitcoinNode({ root });
+  // Which bitcoin.conf: the one named now, else the one NodeSignal's RPC
+  // login was put in before (setup, or rpc-access add --bitcoin-conf), else
+  // what detection finds. When the recorded file is gone, only --redetect
+  // looks for another: the disk it is on may just not be mounted, and a new
+  // file there would be hidden by it later.
+  const redetect = argv.includes('--redetect');
+  const recorded = confOption(argv) ? null : core.readRpcRecord(P(cfgPath));
+  const gone = !!recorded && !fs.existsSync(P(recorded));
+  let known = confOption(argv) || (gone ? '' : recorded) || '';
+  let det = await core.detectBitcoinNode({ root });
+  if (recorded && redetect && det.confInUse) known = '';   // the node moved: a running one reads another file
+  if (known) det = await core.detectBitcoinNode({ root, confPath: known });
 
   if (det.installed) say(`Bitcoin node found: ${det.how.filter((h) => !/^ignored /.test(h)).slice(0, 3).join('; ')}`);
   else say('No Bitcoin node was found on this machine.');
@@ -786,7 +825,7 @@ async function cmdSetup(ctx) {
   }
   // the daemon cannot read bitcoin.conf any more, so it learns the RPC
   // address (rpcport, rpcconnect, test chains) from its own config
-  if (det.installed && (!cfg['rpc-url'] || argv.includes('--redetect'))) cfg['rpc-url'] = det.rpcUrl;
+  if (det.installed && (!cfg['rpc-url'] || redetect)) cfg['rpc-url'] = det.rpcUrl;
 
   // 3. state directory, never emptied or replaced
   // a 1.2 from-source unit had no config file: its history sat in --data,
@@ -804,11 +843,11 @@ async function cmdSetup(ctx) {
     if (has) say(`Note: ${printable(oldData, 300)} also holds NodeSignal state; ${STATE_DIR} already has its own, so it was left alone.`);
     else migrateState(core, P, oldData, user);
   }
-  chownTree(P(STATE_DIR), user);
+  chownTree(P(STATE_DIR), user, P);
   try { fs.chmodSync(P(STATE_DIR), 0o700); } catch { }
 
   // 4. NodeSignal's own RPC login, in bitcoin.conf and in the config
-  const confPath = optValue(argv, 'bitcoin-conf') || core.readRpcRecord(P(cfgPath)) || core.nodeConfPath(det);
+  const confPath = known || (gone && !redetect ? null : core.nodeConfPath(det));
   let access = null;
   if (confPath) {
     try {
@@ -831,6 +870,7 @@ async function cmdSetup(ctx) {
     try { execFileSync('systemctl', ['daemon-reload'], { stdio: 'ignore', timeout: 30000 }); } catch { }
   }
 
+  if (access && access.previous) sayPrevious(access.previous);
   if (access && access.result.changed) {
     say(`Added NodeSignal's RPC login to ${confPath}${access.result.created ? ' (new file)' : ''}:`);
     for (const l of access.result.lines) say('  ' + l.replace(/\$[0-9a-f]{64}$/, '$<hash>'));
@@ -840,10 +880,13 @@ async function cmdSetup(ctx) {
     for (const l of core.RPC_RESTART_TEXT.linux) say(l);
     return 0;
   }
-  if (access) say(`RPC login: user ${core.RPC_USER} in ${confPath} (unchanged)`);
-  else {
+  if (access) say(`RPC login: user ${core.RPC_USER} in ${confPath} (${access.result.byHand ? 'the lines you added' : 'unchanged'})`);
+  else if (gone && !redetect) {
+    say(`NodeSignal's RPC login is in ${printable(recorded, 300)}, which is not there now (a disk that is not mounted?), so no bitcoin.conf was changed.`);
+    say('If your node uses another file now: sudo nodesignal setup --redetect');
+  } else {
     say(confPath ? 'NodeSignal could not add its RPC login to bitcoin.conf. Add these lines by hand,'
-      : 'No bitcoin.conf was found, so NodeSignal\'s RPC login was not added. Add these lines to');
+      : `No bitcoin.conf was ${det.ambiguous ? 'chosen (see the note above)' : 'found'}, so NodeSignal's RPC login was not added. Add these lines to`);
     say(confPath ? 'then restart your node:' : 'the node\'s bitcoin.conf, then restart it (or run: sudo nodesignal rpc-access add --bitcoin-conf <file>):');
     printManualLines(core, cfg);
   }
@@ -851,6 +894,10 @@ async function cmdSetup(ctx) {
   // 5. RPC check
   if (det.installed) await printRpcCheck(core, det, cfg, { root });
   return 0;
+}
+// The node moved: purge finds one block only, by the record.
+function sayPrevious(file) {
+  say(`Note: ${printable(file, 300)} still has NodeSignal's RPC lines from before. If that file is no longer used, remove them: ${IS_WIN ? 'nodesignal.exe' : 'sudo nodesignal'} rpc-access remove --bitcoin-conf ${printable(file, 300)}`);
 }
 function printManualLines(core, cfg) {
   say('  ' + core.makeRpcAuth(core.RPC_USER, cfg['rpc-pass']));
@@ -862,9 +909,18 @@ function printManualLines(core, cfg) {
    is that user's, so it can swap entries while this runs: GNU chown -R -P
    walks it with fts relative to each open folder and never follows a link
    (with -R -P it changes a link itself, not its target), and --from=0 only
-   touches what root owns. */
-function chownTree(dir, user) {
+   touches what root owns. A hard link is the file itself, though: where the
+   kernel lets any account link any file (fs.protected_hardlinks=0, not the
+   default on Debian or Ubuntu), that user could have put one of root's files
+   in its folder, and chown would hand it over. */
+function chownTree(dir, user, P) {
   if (!isRoot()) return;
+  let links = '';
+  try { links = fs.readFileSync(P('/proc/sys/fs/protected_hardlinks'), 'utf8').trim(); } catch { }
+  if (links === '0' && fs.lstatSync(dir).uid !== 0) {
+    say(`Note: fs.protected_hardlinks is 0 on this machine, so root changed no file owner in ${dir}: another account could have linked a file of root's into it. If NodeSignal cannot read a file there, check it and give it to ${user.name} yourself.`);
+    return;
+  }
   try { execFileSync('chown', ['-R', '-P', '--no-dereference', '--from=0', `${user.uid}:${user.gid}`, dir], { stdio: 'ignore', timeout: 120000 }); }
   catch (e) { say(`Note: could not hand ${dir} to ${user.name} (${e.code || 'chown failed'}). Fix it with: sudo chown -R -P --from=0 ${user.name}: ${dir}`); }
 }
@@ -906,20 +962,25 @@ function removeOldDropIn(P) {
 async function cmdRpcAccess(ctx, sub) {
   const { core, cfgPath, cfgError } = ctx;
   if (!['show', 'add', 'remove', 'rotate'].includes(sub)) { say('usage: nodesignal rpc-access show|add|remove|rotate [--bitcoin-conf <file>]'); return 2; }
-  let confPath = optValue(ctx.argv, 'bitcoin-conf') || core.readRpcRecord(cfgPath);
+  let confPath = confOption(ctx.argv) || core.readRpcRecord(cfgPath);
   let det = null;
   if (!confPath) { det = await core.detectBitcoinNode(); confPath = core.nodeConfPath(det); }
   if (!confPath) {
-    say('No bitcoin.conf was found. Point at it: nodesignal rpc-access ' + sub + ' --bitcoin-conf /path/to/bitcoin.conf');
+    say((det.ambiguous ? 'More than one account has a Bitcoin node on this machine, and NodeSignal cannot tell which one is yours.' : 'No bitcoin.conf was found.') + ' Point at it: nodesignal rpc-access ' + sub + ' --bitcoin-conf /path/to/bitcoin.conf');
     return 1;
   }
   const sudo = IS_WIN ? '' : 'Try again with sudo.';
+  if (!confOption(ctx.argv) && core.readRpcRecord(cfgPath) && !fs.existsSync(confPath)) {
+    say(`NodeSignal's RPC login is in ${printable(confPath, 300)}, which is not there now (or cannot be seen without sudo; or its disk is not mounted). Nothing was changed.`);
+    say(`If your node uses another file: nodesignal rpc-access ${sub} --bitcoin-conf /path/to/bitcoin.conf`);
+    return 1;
+  }
   if (sub === 'show') {
     const st = core.rpcAccessState(confPath);
     if (st.unreadable) { say(`Cannot read ${confPath}: ${st.unreadable}.`); if (/EACCES/.test(st.unreadable)) say(sudo); return 1; }
     say(`bitcoin.conf: ${confPath}`);
     if (!st.on) { say('NodeSignal RPC access: not set up. Add it with: ' + (IS_WIN ? 'nodesignal.exe' : 'sudo nodesignal') + ' rpc-access add'); return 0; }
-    say('NodeSignal RPC access: on');
+    say('NodeSignal RPC access: on' + (st.byHand ? ' (lines added by hand)' : ''));
     for (const l of st.lines) say('  ' + l.replace(/\$[0-9a-f]{64}$/, '$<hash>'));
     if (!cfgError && ctx.cfg['rpc-pass']) say(core.rpcAuthMatches(st.rpcauth, core.RPC_USER, ctx.cfg['rpc-pass'])
       ? `It matches the password in ${cfgPath}.` : `It does NOT match the password in ${cfgPath}. Fix it with: rpc-access add`);
@@ -929,8 +990,13 @@ async function cmdRpcAccess(ctx, sub) {
     let r;
     try { r = core.setRpcAccess(confPath, null); }
     catch (e) { say(e.message); if (/EACCES|EPERM/.test(e.message)) say(sudo); return 1; }
-    try { fs.unlinkSync(core.rpcRecordPath(cfgPath)); } catch { }
-    if (!r.changed) { say(`Nothing to remove: ${confPath} has no NodeSignal RPC block.`); return 0; }
+    // the record goes only with the block it names: purge finds the block by it
+    if (core.samePath(core.readRpcRecord(cfgPath), confPath)) { try { fs.unlinkSync(core.rpcRecordPath(cfgPath)); } catch { } }
+    if (!r.changed) {
+      say(`Nothing to remove: ${confPath} has no NodeSignal RPC block.`);
+      if (core.rpcAccessState(confPath).byHand) say('It has NodeSignal lines that were added by hand; remove those by hand too.');
+      return 0;
+    }
     say(`Removed NodeSignal's rpcauth and rpcwhitelist lines from ${confPath}.`);
     say('NodeSignal cannot reach your node until you add them again (rpc-access add).');
     say('Restart your Bitcoin node for this to take effect. NodeSignal does not do it for you.');
@@ -941,16 +1007,24 @@ async function cmdRpcAccess(ctx, sub) {
   if (cfgError) { say(`Cannot read ${cfgPath}: ${cfgError}.`); if (cfgError === 'permission denied') say(sudo); return 1; }
   const cfg = Object.assign({}, ctx.cfg);
   if (sub === 'rotate') { delete cfg['rpc-pass']; say('Making a new password for NodeSignal\'s RPC login.'); }
-  if (!det) det = await core.detectBitcoinNode();
+  if (!det) det = await core.detectBitcoinNode({ confPath });
   let access;
   try {
     access = core.installRpcAccess({ cfg, cfgPath, confPath, owner: det.owner, cmdlineWhitelist: !!det.rpcWhitelistOnCmdline });
     if (access.cfgChanged) core.writeConfig(cfgPath, cfg);
   } catch (e) {
     say(e.message);
-    if (/EACCES|EPERM/.test(e.message + (e.code || ''))) say(sudo);
+    if (/EACCES|EPERM/.test(e.message + (e.code || ''))) { say(sudo); return 1; }
+    if (!/by hand/.test(e.message)) return 1;
+    // the lines to add, for the password in the config (saved now if it is new)
+    try { if (cfg['rpc-pass'] !== ctx.cfg['rpc-pass']) core.writeConfig(cfgPath, cfg); }
+    catch (e2) { say(`Could not write ${cfgPath}: ${e2.code || e2.message}`); return 1; }
+    say('The lines, at the top of that file (before any [section]); then restart your Bitcoin node:');
+    printManualLines(core, cfg);
+    if (cfg['rpc-pass'] !== ctx.cfg['rpc-pass']) await restartDaemon(ctx);
     return 1;
   }
+  if (access.previous) sayPrevious(access.previous);
   if (!access.result.changed) say(`Nothing to change: ${confPath} already has NodeSignal's RPC login.`);
   else {
     say(`Added NodeSignal's RPC login to ${confPath}.`);

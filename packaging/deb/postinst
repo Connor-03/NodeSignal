@@ -10,6 +10,17 @@ NS="$R/opt/nodesignal"
 
 case "$1" in
   configure) ;;
+  abort-upgrade|abort-remove|abort-deconfigure)
+    # dpkg gave up (a full disk, for example) and keeps this version; prerm
+    # had already stopped the service, and nothing else starts it again
+    if [ -z "$R" ] && [ -d /run/systemd/system ]; then
+      if [ "$1" != abort-upgrade ]; then
+        systemctl enable nodesignal.service >/dev/null 2>&1 || true
+        systemctl enable --now nodesignal-update.path >/dev/null 2>&1 || true
+      fi
+      if systemctl is-enabled --quiet nodesignal.service; then systemctl start nodesignal.service || true; fi
+    fi
+    exit 0 ;;
   *) exit 0 ;;
 esac
 

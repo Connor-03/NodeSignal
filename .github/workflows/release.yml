@@ -53,7 +53,8 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then v="${INPUT_VERSION#v}"; else v="${REF_NAME#v}"; fi
-          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.+~-][0-9A-Za-z.+~-]+)?$'; then
+          # the whole text, not one line of it (grep): it goes into later run steps
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+~-][0-9A-Za-z.+~-]+)?$ ]]; then
             echo "::error::not a version: '$v'"; exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -267,18 +268,23 @@ jobs:
       - name: Create or update the release
         if: needs.version.outputs.publish == 'true'
         run: |
+          # An existing tag must be this commit (a run by hand on another one
+          # would put binaries under a tag that shows different source).
+          # Second line: the commit an annotated tag points at.
+          at="$(git -C src ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | cut -f1)"
+          if [ -n "$at" ] && ! printf '%s\n' "$at" | grep -qx "$GITHUB_SHA"; then
+            echo "::error::the tag $TAG exists at another commit than $GITHUB_SHA; nothing was published"; exit 1
+          fi
+          files=(dist/NodeSignal-Setup-windows-x64.exe dist/nodesignal-linux-amd64.deb dist/nodesignal-linux-arm64.deb
+            dist/SHA256SUMS.txt dist/nodesignal-release.json)
+          if [ -f dist/nodesignal-release.json.sig ]; then files+=(dist/nodesignal-release.json.sig); fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --notes-file notes.md
+            gh release upload "$TAG" --clobber "${files[@]}"
           else
             pre=""
             case "$VERSION" in *-*) pre="--prerelease" ;; esac   # releases/latest skips pre-releases
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "NodeSignal $VERSION" --notes-file notes.md $pre
+            # with its files: gh keeps it a draft until they are all uploaded, so
+            # no installed copy sees a release without its signed manifest
+            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "NodeSignal $VERSION" --notes-file notes.md $pre
           fi
-          extra=""
-          if [ -f dist/nodesignal-release.json.sig ]; then extra="dist/nodesignal-release.json.sig"; fi
-          gh release upload "$TAG" --clobber \
-            dist/NodeSignal-Setup-windows-x64.exe \
-            dist/nodesignal-linux-amd64.deb \
-            dist/nodesignal-linux-arm64.deb \
-            dist/SHA256SUMS.txt \
-            dist/nodesignal-release.json $extra

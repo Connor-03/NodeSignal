@@ -197,13 +197,17 @@ test('SAFECOOKIE over a unix socket (cookie path with a quote, a backslash and U
 });
 
 test('a cookie the server does not accept: Tor\'s refusal is reported clearly, without the cookie', async () => {
-  const theirs = crypto.randomBytes(32), ours = crypto.randomBytes(32);
+  const ours = crypto.randomBytes(32);
   const file = cookieFile('stale-cookie', ours);
-  const tor = await mockTor({ methods: ['COOKIE'], cookie: theirs, cookieFile: file }, PORT.wrongCookie);
+  const tor = await mockTor({ methods: ['COOKIE', 'SAFECOOKIE'], cookie: ours, cookieFile: file, custom: (line, { send, sock }) => {
+    if (!line.startsWith('AUTHENTICATE ')) return undefined;
+    send('515 Authentication failed: Password did not match HashedControlPassword *or* authentication cookie.\r\n').then(() => sock.end());
+    return null;
+  } }, PORT.wrongCookie);
   const ctl = track(await tcp(PORT.wrongCookie));
   const err = await tc.authenticate(ctl).then(() => null, (e) => e);
   assert(err, 'authentication must fail');
-  assert(/refused COOKIE authentication: 515 Authentication failed/.test(err.message), err.message);
+  assert(/refused SAFECOOKIE authentication: 515 Authentication failed/.test(err.message), err.message);
   assert(err.message.includes(`127.0.0.1:${PORT.wrongCookie}`), 'names the endpoint');
   assert(!err.message.toLowerCase().includes(ours.toString('hex')), 'no cookie in the error');
   await until(() => ctl.closed, 2000, 'Tor to close the connection after 515');
@@ -234,16 +238,22 @@ test('SAFECOOKIE: a server that cannot prove it knows the cookie is refused befo
   ctl2.close();
 });
 
-test('COOKIE when Tor does not offer SAFECOOKIE', async () => {
+test('COOKIE without SAFECOOKIE: the cookie is not sent to a program that has not proved it is Tor', async () => {
+  // Whatever answers on the port also names the file, so an impostor would
+  // name the real Tor's cookie file and be handed control of that Tor.
   const cookie = crypto.randomBytes(32);
   const file = cookieFile('cookie-plain', cookie);
-  const tor = await mockTor({ methods: ['COOKIE', 'HASHEDPASSWORD'], cookie, cookieFile: file, password: 'unused' }, PORT.cookie);
+  const tor = await mockTor({ methods: ['COOKIE'], cookie, cookieFile: file, password: 'configured' }, PORT.cookie);
   const ctl = track(await tcp(PORT.cookie));
-  assert.strictEqual(await tc.authenticate(ctl, { password: 'unused' }), 'COOKIE');
-  assert.deepStrictEqual(tor.auths, ['COOKIE']);
-  assert.deepStrictEqual(tor.lines, ['PROTOCOLINFO 1', 'AUTHENTICATE ' + cookie.toString('hex').toUpperCase()]);
-  assert.deepStrictEqual(tor.passwords, []);
+  await assert.rejects(tc.authenticate(ctl, { password: 'configured' }), /offers COOKIE authentication without SAFECOOKIE/);
+  assert.deepStrictEqual(tor.lines, ['PROTOCOLINFO 1'], 'nothing was sent');
   ctl.close();
+  // a Tor that also takes the configured password is still used
+  tor.cfg.methods = ['COOKIE', 'HASHEDPASSWORD'];
+  const c2 = track(await tcp(PORT.cookie));
+  assert.strictEqual(await tc.authenticate(c2, { password: 'configured' }), 'HASHEDPASSWORD');
+  assert(!tor.lines.some((l) => l.toLowerCase().includes(cookie.toString('hex'))), 'the cookie itself never goes on the wire');
+  c2.close();
 });
 
 test('HASHEDPASSWORD: quote and backslash escaped; wrong, missing and multi-line passwords', async () => {

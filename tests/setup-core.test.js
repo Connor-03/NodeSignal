@@ -24,10 +24,19 @@ t('every file in packaging/files.json exists', () => {
   assert(list.daemon.includes('nodesignald.js') && list.tools.includes('setup-core.js'));
 });
 
-t('parseConf reads top level and [main], skips other chains and comments', () => {
+// As bitcoind reads it (src/common/args.cpp and settings.cpp): the chain's
+// own [section] or prefix before the top level, the first of several, and no
+// rpcport from the top level on a test chain.
+t('parseConf reads the file as bitcoind does for the chain it selects', () => {
   const c = core.parseConf('rpcuser=a # note\n[test]\nrpcport=1\n[main]\nrpcport=9\nrpcuser=b\n');
-  assert.strictEqual(c.rpcuser, 'a');
+  assert.strictEqual(c.rpcuser, 'b', '[main] comes before the top level');
   assert.strictEqual(c.rpcport, '9');
+  assert.strictEqual(core.parseConf('rpcport=1\nrpcport=2\n').rpcport, '1', 'the first one counts');
+  assert.strictEqual(core.parseConf('main.rpcport=5\ntest.rpcport=6\n').rpcport, '5');
+  assert.strictEqual(core.parseConf('testnet4=1\nrpcport=5\n').rpcport, undefined, 'not from the top on a test chain');
+  assert.strictEqual(core.parseConf('testnet4=1\nrpcport=5\n[testnet4] # mine\nrpcport=6\n').rpcport, '6');
+  assert.strictEqual(core.parseConf('[signet]\nrpcport=6\n', 'signet').rpcport, '6', 'a chain given on the command line');
+  assert.strictEqual(core.chainOf(core.parseConf('signet=1\n[signet]\nregtest=1\n')), 'signet', 'chain switches count at the top only');
 });
 
 t('advertise on/off round trip without sections, LF', () => {
@@ -555,10 +564,17 @@ t('as root, a root-owned bitcoin.conf is refused when another account can change
 
 // a root-owned program that only root can change, for a "trusted" node
 const ROOT_BIN = ['/bin/sh', '/usr/bin/env', '/bin/ls'].find((b) => { try { const s = fs.statSync(b); return s.uid === 0 && !(s.mode & 0o022); } catch { return false; } });
-function fakeProc(r, pid, { uid, args, exe }) {
+function fakeProc(r, pid, { uid, args, exe, exeName = 'bitcoind' }) {
   write(path.join(r, `proc/${pid}/comm`), 'bitcoind\n');
   write(path.join(r, `proc/${pid}/cmdline`), ['bitcoind', ...args].join('\0') + '\0');
   write(path.join(r, `proc/${pid}/status`), `Name:\tbitcoind\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+  // /proc/<pid>/exe names the program itself, so the stand-in is reached
+  // through a name of its own: bitcoind, unless the test says otherwise
+  if (exe === ROOT_BIN) {
+    exe = path.join(r, `bin-${pid}`, exeName);
+    fs.mkdirSync(path.dirname(exe), { recursive: true });
+    fs.symlinkSync(ROOT_BIN, exe);
+  }
   if (exe) fs.symlinkSync(exe, path.join(r, `proc/${pid}/exe`));
 }
 
@@ -960,7 +976,7 @@ t('status prints /health without control characters; advertise takes no onion fr
   write(path.join(pr, 'proc/net/tcp'), PROC_HEAD + procRow(0, LO4 + ':2255', '0A', cfgUid));
   out = cliHealth(['advertise', 'on', '--bitcoin-conf', conf, '--config', cfg], EVIL_HEALTH, { NODESIGNAL_TEST_ROOT: pr });
   assert.strictEqual(out.status, 0, out.stdout + out.stderr);
-  assert.match(fs.readFileSync(conf, 'utf8'), new RegExp('^uacomment=nodesignal:' + 'a'.repeat(56) + '$', 'm'));
+  assert.match(fs.readFileSync(conf, 'utf8'), new RegExp('^uacomment=nodesignal@' + 'a'.repeat(56) + '$', 'm'));
 });
 
 t('as root, advertise and status against another account\'s program on the web port (final review poc7, real sockets)', async () => {
@@ -998,6 +1014,351 @@ t('agent-brief names /var/lib/nodesignal for the .deb\'s config even when it can
   const out = spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), 'agent-brief', '--config', '/etc/nodesignal/config.json'], { encoding: 'utf8', timeout: 30000 });
   assert.strictEqual(out.status, 0, out.stdout + out.stderr);
   assert.match(out.stdout, /^- state directory: \/var\/lib\/nodesignal /m);
+});
+
+/* ---------------------------------------------------------- setup and update review (Dec 2026) */
+const ONION_ID = 'a'.repeat(56);
+const cliRun = (args, o = {}) => spawnSync(process.execPath, [path.join(ROOT, 'cli.js'), ...args], Object.assign({ encoding: 'utf8', timeout: 30000 }, o));
+
+/* Root cause: "advertise on" wrote uacomment=nodesignal:<onion>, and ":" is
+   not in bitcoind's SAFE_CHARS_UA_COMMENT, so the node did not start again
+   after the restart we ask for ("contains unsafe characters"). */
+t('advertise writes only what bitcoind accepts in a uacomment, and repairs the old form', () => {
+  const safe = /^[A-Za-z0-9 .,;\-_?@]*$/;   // src/util/strencodings.cpp
+  for (const v of [core.uaCommentFor(ONION_ID + '.onion'), core.uaCommentFor(ONION_ID), core.uaCommentFor(''), core.uaCommentFor('x:y')]) assert(safe.test(v), v);
+  assert(core.uaCommentFor(ONION_ID).includes(ONION_ID));
+  const f = path.join(tmp, 'uachars', 'bitcoin.conf');
+  const old = `server=1\n${core.UA_MARKER}\nuacomment=nodesignal:${ONION_ID}\nprune=550\n`;
+  write(f, old);
+  assert.deepStrictEqual([core.uaCommentState(f).on, core.uaCommentState(f).broken], [true, true]);
+  assert(core.setUaComment(f, true, { value: core.uaCommentFor(ONION_ID) }).changed);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), old.replace('nodesignal:' + ONION_ID, 'nodesignal@' + ONION_ID));
+  assert.strictEqual(core.uaCommentState(f).broken, false);
+  write(f, old);
+  core.setUaComment(f, false);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'server=1\nprune=550\n', '"off" removes the old form too');
+});
+
+t('advertise refuses to push the user agent past the 256 characters bitcoind allows', () => {
+  const f = path.join(tmp, 'ualen', 'bitcoin.conf');
+  const conf = `uacomment=${'x'.repeat(100)}\nuacomment=${'y'.repeat(60)}\n`;
+  write(f, conf);
+  assert.throws(() => core.setUaComment(f, true, { value: core.uaCommentFor(ONION_ID) }), /could pass 256 characters, and bitcoind would then not start/);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), conf);
+  assert(core.setUaComment(f, true).changed, 'without the onion it fits');
+});
+
+/* Root cause: bitcoin.conf was cut to nothing and then written, and one
+   fs.writeSync was taken to write everything. On a full disk that lost the
+   end of the operator's bitcoin.conf, or left half a config.json. A disk
+   with room for a file of at most cap bytes: writes stop short there, and
+   only the next one fails, as the kernel does it. */
+function onFullDisk(cap, fn) {
+  const real = fs.writeSync;
+  fs.writeSync = (fd, data, off = 0, len = null, pos = null) => {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+    if (!Buffer.isBuffer(data)) { off = 0; len = null; pos = null; }
+    if (len === null) len = buf.length - off;
+    const at = pos === null ? fs.fstatSync(fd).size : pos;
+    const n = Math.min(len, cap - at);
+    if (n <= 0 && len > 0) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    return real(fd, buf, off, n, at);
+  };
+  try { return fn(); } finally { fs.writeSync = real; }
+}
+t('a full disk leaves bitcoin.conf and the config as they were', () => {
+  const d = path.join(tmp, 'full'), f = path.join(d, 'bitcoin.conf'), c = path.join(d, 'config.json');
+  const conf = 'server=1\n' + '# note\n'.repeat(40) + 'onlynet=onion\n';
+  for (const text of [conf, conf + '[test]\nrpcport=1\n']) {
+    write(f, text);
+    assert.throws(() => onFullDisk(text.length + 50, () => core.setRpcAccess(f, 'pw')), /cannot write .*bitcoin\.conf \(the disk is full\); it was left as it was/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), text);
+    assert(core.setRpcAccess(f, 'pw').changed, 'and with room it is written');
+    assert(core.setRpcAccess(f, null).changed);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), text);
+  }
+  // if it cannot even be put back, the message says so and the copy stays
+  write(f, conf);
+  const cut = fs.ftruncateSync;
+  fs.ftruncateSync = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
+  try { assert.throws(() => onFullDisk(conf.length + 50, () => core.setRpcAccess(f, 'pw')), /it may be damaged: check it before you restart the node \(a copy .*nodesignal-backup\)/); }
+  finally { fs.ftruncateSync = cut; }
+  assert.strictEqual(fs.readFileSync(f + core.BACKUP_SUFFIX, 'utf8'), conf);
+  const nw = path.join(d, 'new', 'bitcoin.conf');
+  assert.throws(() => onFullDisk(20, () => core.setRpcAccess(nw, 'pw')), /cannot create .*ENOSPC/);
+  assert(!fs.existsSync(nw), 'no half-written new file');
+  core.writeConfig(c, { nick: 'a', 'rpc-pass': 'p' });
+  assert.throws(() => onFullDisk(60, () => core.writeConfig(c, { nick: 'a'.repeat(60), 'rpc-pass': 'p' })), /ENOSPC/);
+  assert.strictEqual(core.readConfig(c).nick, 'a');
+  assert.throws(() => onFullDisk(3, () => core.replaceFileSync(c, 'long enough')), /ENOSPC/);
+  assert.strictEqual(core.readConfig(c).nick, 'a');
+  assert.deepStrictEqual(fs.readdirSync(d).filter((x) => /tmp/.test(x)), [], 'no temp file left');
+  // an older install's state: no half state.json that the next setup would keep
+  const src = path.join(d, 'old'), dst = path.join(d, 'state');
+  write(path.join(src, 'state.json'), JSON.stringify({ contacts: {}, pad: 'x'.repeat(100) })); fs.mkdirSync(dst);
+  assert.throws(() => onFullDisk(50, () => core.copyStateTree(src, dst)), /state\.json could not be written .*ENOSPC/);
+  assert.deepStrictEqual(fs.readdirSync(dst), []);
+});
+
+t('detectBitcoinNode follows bitcoind\'s command line and sections to its bitcoin.conf and RPC port', async () => {
+  const url = async (name, conf, args) => {
+    const { r, uid } = fakeRoot('det-' + name, { conf, proc: false });
+    write(path.join(r, 'home/alice/.bitcoin/custom.conf'), 'rpcport=18555\n');
+    if (asRoot) ownTree(path.join(r, 'home/alice'), uid);
+    if (args) fakeProc(r, 4242, { uid, args });
+    const d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+    return [d.confPath.replace('/home/alice/.bitcoin/', ''), d.chain, d.rpcUrl.replace('http://127.0.0.1:', '')].join(' ');
+  };
+  assert.strictEqual(await url('rel', 'server=1\n', ['-conf=custom.conf']), 'custom.conf main 18555', 'a relative -conf starts at the data directory');
+  assert.strictEqual(await url('cmd', 'rpcport=18560\n', ['-signet', '-rpcport=18559']), 'bitcoin.conf signet 18559');
+  assert.strictEqual(await url('chain', '[testnet4]\nrpcport=18561\n', ['-chain=testnet4']), 'bitcoin.conf testnet4 18561');
+  assert.strictEqual(await url('off', 'server=1\n', ['-signet=0']), 'bitcoin.conf main 8332');
+  assert.strictEqual(await url('sect', 'signet=1\n[signet]\nrpcport=18556\n'), 'bitcoin.conf signet 18556');
+  assert.strictEqual(await url('main', 'rpcport=8332\n[main]\nrpcport=18557\n'), 'bitcoin.conf main 18557');
+  assert.strictEqual(await url('top', 'testnet4=1\nrpcport=18558\n'), 'bitcoin.conf testnet4 ' + core.CHAIN_PORT.testnet4, 'bitcoind ignores a top-level rpcport there');
+});
+
+/* Root cause: "trusted" meant a program installed by root, but any account
+   can run that same bitcoind on files of its own (or call another root-owned
+   program bitcoind). With the lower pid its bitcoin.conf was edited, and
+   NodeSignal was pointed at its "node". */
+t('setup is not steered by another account running the root-installed bitcoind', async () => {
+  if (!asRoot) return 'skip needs root to make files of another account';
+  if (!ROOT_BIN) return 'skip no root-owned program to stand in for bitcoind';
+  const mal = (r, o = {}) => {
+    write(path.join(r, 'home/mal/b/bitcoin.conf'), 'rpcport=19999\n');
+    fs.mkdirSync(path.join(r, 'home/mal/b/blocks'), { recursive: true });
+    ownTree(path.join(r, 'home/mal'), OTHER_UID);
+    fakeProc(r, 300, Object.assign({ uid: OTHER_UID, args: ['-conf=/home/mal/b/bitcoin.conf', '-datadir=/home/mal/b'], exe: ROOT_BIN }, o));
+  };
+  // a system-wide node (/var/lib/bitcoind) comes first
+  let r = path.join(tmp, 'steer');
+  write(path.join(r, 'etc/passwd'), `root:x:0:0:root:/root:/bin/sh\nbitcoin:x:${NODE_UID}:${NODE_UID}::/var/lib/bitcoind:/bin/false\nmal:x:${OTHER_UID}:${OTHER_UID}::/home/mal:/bin/sh\n`);
+  write(path.join(r, 'etc/bitcoin/bitcoin.conf'), 'server=1\n');
+  fs.mkdirSync(path.join(r, 'var/lib/bitcoind/blocks'), { recursive: true });
+  ownTree(path.join(r, 'var/lib/bitcoind'), NODE_UID);
+  mal(r);
+  fakeProc(r, 500, { uid: NODE_UID, args: ['-conf=/etc/bitcoin/bitcoin.conf', '-datadir=/var/lib/bitcoind'], exe: ROOT_BIN });
+  let d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+  assert.deepStrictEqual([d.confPath, d.datadir, d.rpcUrl, d.ambiguous], ['/etc/bitcoin/bitcoin.conf', '/var/lib/bitcoind', 'http://127.0.0.1:8332', false]);
+  assert(d.how.some((h) => /^ignored bitcoind \(pid 300\): another account runs it/.test(h)), d.how.join(' | '));
+  // two ordinary accounts: nothing is guessed, edited or pointed at
+  ({ r } = fakeRoot('steer2', { conf: 'server=1\n', proc: false }));
+  fs.appendFileSync(path.join(r, 'etc/passwd'), `mal:x:${OTHER_UID}:${OTHER_UID}::/home/mal:/bin/sh\n`);
+  mal(r);
+  fakeProc(r, 4242, { uid: 1000, args: ['-daemon'], exe: ROOT_BIN });
+  let out = runSetup(r);
+  assert.strictEqual(out.status, 0, out.stdout + out.stderr);
+  assert.match(out.stdout, /more than one account has a Bitcoin node here \(mal, alice\).*rpc-access add --bitcoin-conf/);
+  assert.match(out.stdout, /^ {2}rpcauth=nodesignal:/m, 'the lines to add by hand');
+  for (const f of ['home/mal/b/bitcoin.conf', 'home/alice/.bitcoin/bitcoin.conf']) assert(!/nodesignal/i.test(fs.readFileSync(path.join(r, f), 'utf8')), f);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(r, 'etc/nodesignal/config.json'), 'utf8'))['rpc-url'], 'http://127.0.0.1:8332');
+  // named once, it is used from then on
+  out = runSetup(r, '--bitcoin-conf', '/home/alice/.bitcoin/bitcoin.conf');
+  assert(core.rpcAccessState(path.join(r, 'home/alice/.bitcoin/bitcoin.conf')).on, out.stdout);
+  assert(!/nodesignal/i.test(fs.readFileSync(path.join(r, 'home/mal/b/bitcoin.conf'), 'utf8')));
+  // a root-owned program that is not a Bitcoin node, only called bitcoind
+  ({ r } = fakeRoot('steer3', { conf: 'server=1\n', proc: false }));
+  mal(r, { exeName: 'python3' });
+  fakeProc(r, 4242, { uid: 1000, args: ['-daemon'], exe: ROOT_BIN });
+  d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+  assert.deepStrictEqual([d.confPath, d.ambiguous], ['/home/alice/.bitcoin/bitcoin.conf', false]);
+});
+
+t('with the node stopped, chains in two accounts\' folders are not guessed between', async () => {
+  if (!asRoot) return 'skip needs root to make files of another account';
+  const { r } = fakeRoot('stopped', { conf: 'server=1\n', proc: false });
+  fs.mkdirSync(path.join(r, 'home/mal/.bitcoin/blocks'), { recursive: true });
+  write(path.join(r, 'home/mal/.bitcoin/.cookie'), '__cookie__:x');
+  write(path.join(r, 'home/mal/.bitcoin/bitcoin.conf'), 'rpcport=19999\n');
+  ownTree(path.join(r, 'home/mal'), OTHER_UID);
+  let d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+  assert.deepStrictEqual([d.installed, d.ambiguous, d.confPath, d.rpcUrl], [true, true, null, 'http://127.0.0.1:8332']);
+  // nor when only the other account's node runs just now
+  fakeProc(r, 300, { uid: OTHER_UID, args: ['-daemon'], exe: ROOT_BIN });
+  d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+  assert.deepStrictEqual([d.ambiguous, d.confPath, d.rpcUrl], [true, null, 'http://127.0.0.1:8332']);
+  fs.rmSync(path.join(r, 'proc'), { recursive: true });
+  // an old folder of root's beside alice's running node is no reason to ask
+  const { r: r2, uid: u2 } = fakeRoot('stopped2', { conf: 'server=1\n', proc: false });
+  fs.mkdirSync(path.join(r2, 'root/.bitcoin/blocks'), { recursive: true });
+  fakeProc(r2, 4242, { uid: u2, args: ['-daemon'], exe: ROOT_BIN });
+  d = await core.detectBitcoinNode({ root: r2, platform: 'linux' });
+  assert.deepStrictEqual([d.ambiguous, d.confPath], [false, '/home/alice/.bitcoin/bitcoin.conf']);
+  write(path.join(r, 'etc/bitcoin/bitcoin.conf'), 'rpcport=18562\n');   // the system-wide one decides
+  d = await core.detectBitcoinNode({ root: r, platform: 'linux' });
+  assert.deepStrictEqual([d.ambiguous, d.confPath, d.rpcUrl], [false, '/etc/bitcoin/bitcoin.conf', 'http://127.0.0.1:18562']);
+});
+
+/* Root cause: root read the file another account named with -conf= as it
+   came: a FIFO made setup (so apt) wait forever. */
+t('setup does not hang on a -conf that is a FIFO', () => {
+  if (process.platform === 'win32' || spawnSync('mkfifo', ['--version']).error) return 'skip needs mkfifo';
+  const { r, uid } = fakeRoot('fifo', { conf: 'server=1\n', proc: false });
+  const f = path.join(r, 'home/alice/x.conf');
+  assert.strictEqual(spawnSync('mkfifo', [f]).status, 0);
+  if (asRoot) fs.chownSync(f, uid, uid);
+  fakeProc(r, 4242, { uid, args: ['-conf=/home/alice/x.conf'] });
+  const out = cliRun(['setup', '--root', r], { timeout: 10000, killSignal: 'SIGKILL' });
+  assert.strictEqual(out.status, 0, String(out.error || out.stdout));
+  assert.strictEqual(core.uaCommentState(f).unreadable, 'it is not a regular file');
+  assert.strictEqual(core.rpcAccessState(f).unreadable, 'it is not a regular file');
+});
+
+t('the recorded bitcoin.conf is a full path, survives --redetect, and is never recreated elsewhere', () => {
+  const { r, uid } = fakeRoot('record', { proc: false });
+  const rec = path.join(r, 'etc/nodesignal/bitcoin-conf'), cfg = () => JSON.parse(fs.readFileSync(path.join(r, 'etc/nodesignal/config.json'), 'utf8'));
+  write(path.join(r, 'srv/btc/bitcoin.conf'), 'rpcport=18555\n');
+  if (asRoot) ownTree(path.join(r, 'srv/btc'), uid);
+  // "rpc-access add --bitcoin-conf <file>", then "setup --redetect" (LinuxInstallGuide.txt)
+  write(rec, '/srv/btc/bitcoin.conf\n');
+  let out = runSetup(r, '--redetect');
+  assert.strictEqual(out.status, 0, out.stdout + out.stderr);
+  assert(core.rpcAccessState(path.join(r, 'srv/btc/bitcoin.conf')).on, out.stdout);
+  assert.strictEqual(cfg()['rpc-url'], 'http://127.0.0.1:18555', 'the port of that file, not of the one detection finds');
+  // its disk is not mounted: an upgrade writes nothing there or elsewhere
+  fs.renameSync(path.join(r, 'srv/btc'), path.join(r, 'srv/away'));
+  out = runSetup(r);
+  assert.match(out.stdout, /RPC login is in \/srv\/btc\/bitcoin\.conf, which is not there now/);
+  assert(!fs.existsSync(path.join(r, 'srv/btc')) && !fs.existsSync(path.join(r, 'home/alice/.bitcoin/bitcoin.conf')));
+  assert.strictEqual(fs.readFileSync(rec, 'utf8'), '/srv/btc/bitcoin.conf\n');
+  // the node moved for good: --redetect finds the new place
+  out = runSetup(r, '--redetect');
+  assert(core.rpcAccessState(path.join(r, 'home/alice/.bitcoin/bitcoin.conf')).on, out.stdout);
+  assert.strictEqual(fs.readFileSync(rec, 'utf8'), '/home/alice/.bitcoin/bitcoin.conf\n');
+  // moved while the old file is still there: the one a running node reads
+  fs.renameSync(path.join(r, 'srv/away'), path.join(r, 'srv/btc'));
+  fakeProc(r, 4242, { uid, args: ['-conf=/srv/btc/bitcoin.conf'] });
+  out = runSetup(r, '--redetect');
+  assert.strictEqual(fs.readFileSync(rec, 'utf8'), '/srv/btc/bitcoin.conf\n');
+  assert.match(out.stdout, /Note: \/home\/alice\/\.bitcoin\/bitcoin\.conf still has NodeSignal's RPC lines.*rpc-access remove --bitcoin-conf \/home/);
+});
+
+t('rpc-access: a relative --bitcoin-conf is recorded in full; removing from another file keeps the record', () => {
+  const d = fs.realpathSync(fs.mkdirSync(path.join(tmp, 'rel/a'), { recursive: true }) && path.join(tmp, 'rel'));
+  const a = path.join(d, 'a', 'bitcoin.conf'), b = path.join(d, 'b', 'bitcoin.conf'), cfg = path.join(d, 'etc', 'config.json');
+  write(a, 'server=1\n'); write(b, 'server=1\n'); write(cfg, '{}');
+  const recorded = () => core.readRpcRecord(cfg);
+  assert.strictEqual(cliRun(['rpc-access', 'add', '--bitcoin-conf', 'bitcoin.conf', '--config', cfg], { cwd: path.join(d, 'a') }).status, 0);
+  assert.strictEqual(recorded(), a);
+  const out = cliRun(['rpc-access', 'add', '--config', cfg, '--bitcoin-conf', b]);
+  assert.match(out.stdout, /still has NodeSignal's RPC lines from before/);
+  assert.strictEqual(cliRun(['rpc-access', 'remove', '--config', cfg, '--bitcoin-conf', a]).status, 0);
+  assert.strictEqual(recorded(), b, 'purge still finds the block in use');
+  fs.renameSync(b, b + '.away');
+  for (const sub of ['add', 'rotate', 'remove', 'show']) assert.strictEqual(cliRun(['rpc-access', sub, '--config', cfg]).status, 1, sub);
+  assert(!fs.existsSync(b)); assert.strictEqual(recorded(), b);
+  fs.renameSync(b + '.away', b);
+  assert.strictEqual(cliRun(['rpc-access', 'remove', '--config', cfg]).status, 0);
+  assert.strictEqual(recorded(), null);
+});
+
+t('where the lines go in by hand, rpc-access prints them, and they are recognised afterwards', () => {
+  const d = path.join(tmp, 'hand'), f = path.join(d, 'bitcoin.conf'), cfg = path.join(d, 'config.json');
+  write(f, 'includeconf=more.conf\nserver=1\n'); write(cfg, '{}');
+  let out = cliHooked(['rpc-access', 'add', '--bitcoin-conf', f, '--config', cfg]);
+  assert.strictEqual(out.status, 1);
+  const lines = out.stdout.split('\n').map((l) => l.trim()).filter((l) => /^rpc(auth|whitelist)=/.test(l));
+  assert.strictEqual(lines.length, 2, out.stdout);
+  assert(core.rpcAuthMatches(lines[0], 'nodesignal', core.readConfig(cfg)['rpc-pass']), 'they match the saved password');
+  assert(!out.stdout.includes(core.readConfig(cfg)['rpc-pass']));
+  const byHand = `includeconf=more.conf\n${lines.join('   # by hand\n')}\nserver=1\n`;
+  write(f, byHand);
+  out = cliHooked(['rpc-access', 'add', '--bitcoin-conf', f, '--config', cfg]);
+  assert.strictEqual(out.status, 0, out.stdout);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), byHand);
+  assert.match(cliHooked(['rpc-access', 'show', '--bitcoin-conf', f, '--config', cfg]).stdout, /on \(lines added by hand\)[^]*It matches the password/);
+  // not inside a [section], and not without the whitelist
+  for (const t2 of [`[main]\n${lines.join('\n')}\n`, lines[0] + '\n']) { write(f, t2); assert.strictEqual(core.rpcAccessState(f).on, false, t2); }
+});
+
+t('a comment after a [section] name is fine, as it is for bitcoind', () => {
+  const f = path.join(tmp, 'sectnote', 'bitcoin.conf'), conf = 'server=1\n[test] # my test chain\nrpcport=1\n';
+  write(f, conf);
+  core.setRpcAccess(f, 'pw');
+  assert(/access: end\n\n\[test\]/.test(fs.readFileSync(f, 'utf8')), 'the block goes above the section');
+  core.setRpcAccess(f, null);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), conf);
+});
+
+t('setup changes no owner in the state folder where any account may hard-link root\'s files', () => {
+  if (!asRoot) return 'skip needs root';
+  const { r } = fakeRoot('hardlink', { conf: 'server=1\n' });
+  const sd = path.join(r, 'var/lib/nodesignal'), secret = path.join(r, 'secret');
+  fs.mkdirSync(sd, { recursive: true }); fs.chownSync(sd, 999, 999);
+  write(secret, 'root only\n'); fs.linkSync(secret, path.join(sd, 'x'));
+  write(path.join(r, 'proc/sys/fs/protected_hardlinks'), '0\n');
+  const out = runSetup(r);
+  assert.strictEqual(out.status, 0, out.stdout + out.stderr);
+  assert.strictEqual(fs.statSync(secret).uid, 0);
+  assert.match(out.stdout, /fs\.protected_hardlinks is 0/);
+});
+
+t('agent-brief --file never writes through a link; update install leaves a from-source copy alone', () => {
+  const d = path.join(tmp, 'brief'), victim = path.join(d, 'victim'), link = path.join(d, 'brief.txt');
+  write(victim, 'keep\n'); fs.symlinkSync(victim, link);
+  const out = cliRun(['agent-brief', '--file', link]);
+  assert.strictEqual(out.status, 1); assert.match(out.stdout, /is not a plain file/);
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'keep\n');
+  assert(!fs.existsSync(path.join(ROOT, 'VERSION')), 'only the packages carry a VERSION file');
+  const up = cliRun(['update', 'install']);
+  assert.strictEqual(up.status, 1); assert.match(up.stdout, /installed from source: update it with git pull/);
+  assert(!/Asking GitHub/.test(up.stdout), 'before any network');
+});
+
+/* Root cause: install.js told the operator to publish the console on the
+   onion address that goes to other operators. The Host check does not help
+   there: the peer writes the Host header, and Tor passes it on. */
+t('no installer or command tells the operator to put the web console on an onion', () => {
+  for (const f of ['install.js', 'cli.js', 'install-node.sh', 'packaging/windows/sea-main.js', 'setup-core.js']) {
+    for (const m of fs.readFileSync(path.join(ROOT, f), 'utf8').matchAll(/HiddenServicePort.*/g)) assert(!/8789|web-?port/i.test(m[0]), `${f}: ${m[0]}`);
+  }
+});
+
+/* The maintainer scripts, with /run/systemd/system and /etc/nodesignal in a
+   temp folder and a systemctl that only writes down what it was asked. */
+function debScript(name, args, dir, uacommentConf = '') {
+  const bin = path.join(dir, 'bin'), calls = path.join(dir, 'calls');
+  write(path.join(bin, 'systemctl'), `#!/bin/sh\necho "$*" >> "${calls}"\n`); fs.chmodSync(path.join(bin, 'systemctl'), 0o755);
+  fs.mkdirSync(path.join(dir, 'systemd'), { recursive: true });
+  if (uacommentConf) write(path.join(dir, 'etc/bitcoin-conf'), uacommentConf + '\n');
+  fs.rmSync(calls, { force: true });
+  const src = fs.readFileSync(path.join(ROOT, 'packaging/deb', name), 'utf8').replaceAll('/run/systemd/system', path.join(dir, 'systemd')).replaceAll('/etc/nodesignal', path.join(dir, 'etc'));
+  write(path.join(dir, name), src);
+  const out = spawnSync('sh', [path.join(dir, name), ...args], { encoding: 'utf8', timeout: 30000, env: Object.assign({}, process.env, { PATH: bin + ':' + process.env.PATH }) });
+  assert.strictEqual(out.status, 0, out.stderr);
+  return { calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n') : [], out: out.stdout };
+}
+/* Root cause: prerm stops the service before an upgrade, and when dpkg then
+   gave up (a full disk) postinst abort-upgrade did nothing, so a failed
+   in-app update left NodeSignal stopped. */
+t('an upgrade or removal that dpkg gives up on starts the service again', () => {
+  if (process.platform === 'win32') return 'skip needs sh';
+  const d = path.join(tmp, 'abort');
+  assert.deepStrictEqual(debScript('prerm', ['upgrade', '1.5.0'], d).calls, ['stop nodesignal.service']);
+  assert.deepStrictEqual(debScript('postinst', ['abort-upgrade', '1.5.0'], d).calls, ['is-enabled --quiet nodesignal.service', 'start nodesignal.service']);
+  const back = debScript('postinst', ['abort-remove'], d).calls;
+  assert(back.includes('enable nodesignal.service') && back.includes('enable --now nodesignal-update.path') && back.at(-1) === 'start nodesignal.service', back.join(' | '));
+});
+t('removing the package names the bitcoin.conf setup used when it still advertises', () => {
+  if (process.platform === 'win32') return 'skip needs sh';
+  const d = path.join(tmp, 'prerm'), conf = path.join(d, 'somewhere', 'bitcoin.conf');
+  write(conf, `uacomment=${core.uaCommentFor(ONION_ID)}\n`);
+  assert.strictEqual(debScript('prerm', ['remove'], d, conf).out.split(`Note: ${conf} still advertises NodeSignal`).length, 2);
+});
+
+t('install-node.sh takes the real node program, not a version manager\'s launcher, and a readable folder', () => {
+  if (process.platform === 'win32' || spawnSync('bash', ['-c', ':']).status !== 0) return 'skip needs bash';
+  const src = fs.readFileSync(path.join(ROOT, 'install-node.sh'), 'utf8');
+  const a = src.indexOf('\nNODE_BIN='), b = src.indexOf('\nesac', a);
+  assert(a > 0 && b > a);
+  const bin = path.join(tmp, 'shims'), shim = path.join(bin, 'node');
+  write(shim, `#!/bin/sh\nexec "${process.execPath}" "$@"\n`); fs.chmodSync(shim, 0o755);
+  const run = spawnSync('bash', ['-euo', 'pipefail', '-c', `DEST=/opt/nodesignal\n${src.slice(a, b + 6)}\necho "BIN=$NODE_BIN"`],
+    { encoding: 'utf8', timeout: 30000, env: Object.assign({}, process.env, { PATH: bin + ':' + process.env.PATH }) });
+  assert.strictEqual(run.status, 0, run.stderr);
+  assert(run.stdout.includes('BIN=' + fs.realpathSync(process.execPath) + '\n'), run.stdout);
+  assert.match(src, /sudo install -d -m 0755 "\$DEST"/);   // mkdir -p under umask 077 locks the service user out
 });
 
 (async () => {

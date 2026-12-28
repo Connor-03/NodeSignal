@@ -43,6 +43,12 @@ const t = async (name, fn) => { try { await fn(); console.log('  ok   ' + name);
   });
   await t('absurd KDF parameters are refused before allocating', async () => {
     await assert.rejects(store.unlock({ ...vault, kdf: { ...vault.kdf, N: 2 ** 30 } }, 'correct horse battery'), /bad KDF/);
+    // each value inside its own range, together 2 GiB of memory or many times the work
+    for (const k of [{ N: 2 ** 20, r: 16, p: 1 }, { N: 2 ** 19, r: 8, p: 1 }, { N: 2 ** 18, r: 8, p: 4 }, { N: 2 ** 17, r: 16, p: 4 }]) {
+      await assert.rejects(store.unlock({ ...vault, kdf: { ...vault.kdf, ...k } }, 'correct horse battery'), /bad KDF/, JSON.stringify(k));
+    }
+    // what createVault writes, and up to four times that, is fine
+    await assert.rejects(store.unlock({ ...vault, kdf: { ...vault.kdf, N: 2 ** 18 } }, 'correct horse battery'), /wrong passphrase/);
   });
   await t('changing the passphrase keeps old messages readable', async () => {
     const s = store.seal(vault.pub, 'old message');

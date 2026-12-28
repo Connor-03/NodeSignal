@@ -16,7 +16,10 @@ if [ -d /run/systemd/system ]; then
 fi
 
 if [ "$1" = "remove" ]; then
-  for c in /etc/bitcoin/bitcoin.conf /var/lib/bitcoind/bitcoin.conf /var/lib/bitcoin/bitcoin.conf /home/*/.bitcoin/bitcoin.conf /root/.bitcoin/bitcoin.conf; do
+  # the one setup used, wherever it is, then the usual places
+  rec="$(head -n 1 /etc/nodesignal/bitcoin-conf 2>/dev/null)" || rec=""
+  for c in "$rec" /etc/bitcoin/bitcoin.conf /var/lib/bitcoind/bitcoin.conf /var/lib/bitcoin/bitcoin.conf /home/*/.bitcoin/bitcoin.conf /root/.bitcoin/bitcoin.conf; do
+    if [ "$c" = "$rec" ]; then [ -z "${seen:-}" ] || continue; seen=1; fi
     if [ -f "$c" ] && grep -qs '^[[:space:]]*uacomment[[:space:]]*=[[:space:]]*nodesignal' "$c"; then
       echo "Note: $c still advertises NodeSignal (uacomment=nodesignal)."
       echo "      Remove that line yourself and restart your node if you no longer want it."

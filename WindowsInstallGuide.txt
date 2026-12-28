@@ -110,8 +110,13 @@ mapping.
 Advertise NodeSignal in your node's user agent: adds
 "uacomment=nodesignal" to bitcoin.conf (a one-time backup is kept as
 bitcoin.conf.nodesignal-backup). It is PUBLIC: every peer your node
-connects to will see it. It takes effect after you close and restart
-Bitcoin Core or Knots yourself; NodeSignal never restarts it.
+connects to will see it. With an onion address the line reads
+"uacomment=nodesignal@<onion>". It takes effect after you close and
+restart Bitcoin Core or Knots yourself; NodeSignal never restarts it.
+While it is on, NodeSignal also calls the peers that say the same, to see
+which of them answer (Status page, "Calling peers"). If you turned it on
+with 1.4.0, turn it on again BEFORE you restart Bitcoin Core: 1.4.0 wrote
+the onion after a colon, and Bitcoin Core does not start with one there.
 
 Router port mapping: NodeSignal asks your router (UPnP / NAT-PMP) to
 forward its peer port, so operators outside your network can reach you
@@ -130,14 +135,14 @@ Change either later. Windows PowerShell or Command Prompt:
 (on|off for both.)
 
 Updates (1.4): NodeSignal checks GitHub Releases once a day and shows a
-newer version in the console's status panel. "Install" there replaces the
+newer version on the console's Status page. "Install" there replaces the
 program and restarts NodeSignal, but only for a release signed with the
 NodeSignal release key built into your copy. Turn the check off, Windows
 PowerShell:
 
     & "$env:LOCALAPPDATA\NodeSignal\nodesignal.exe" updates off
 
-Identity backup (1.4): the status panel's "Back up" button downloads a
+Identity backup (1.4): "Back up identity" on the Status page downloads a
 passphrase-sealed file with your keys and contacts. Restore it, Windows
 PowerShell:
 

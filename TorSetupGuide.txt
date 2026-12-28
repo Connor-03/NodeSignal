@@ -65,9 +65,12 @@ Add:
     HiddenServiceDir /var/lib/tor/nodesignal/
     HiddenServicePort 8788 127.0.0.1:8788
 
-Port 8788 is the one other operators need. Do not publish 8789, your web
-interface: it answers only as localhost:8789 and refuses any other
-address (an .onion included). Reach it remotely through an SSH tunnel.
+Port 8788 is the one other operators need. NEVER add 8789, your web
+interface. It only answers to the name localhost:8789, but whoever
+connects through your onion writes that name themselves, so the check
+does not keep them out. The from-source installer (install.js) up to 1.4.0
+printed a line for 8789: if it is in your torrc, delete it and restart
+Tor. Reach the web interface remotely through an SSH tunnel.
 
 Restart Tor:
 

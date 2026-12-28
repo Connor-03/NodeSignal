@@ -711,6 +711,45 @@ const server = http.createServer((req, res) => {
     assert(!fs.existsSync(mfile + '.sig'), 'a signature for the previous manifest is removed');
   });
 
+  /* Root cause: the version typed for a run by hand was checked with grep,
+     which passes when ONE line of several matches, and the rest went into
+     the job outputs and later run steps. And a run by hand could put binaries
+     from one commit under a tag that shows another. The two steps are run
+     here as release.yml has them, with gh and git replaced. */
+  const bash = spawnSync('bash', ['-c', ':']).status === 0;
+  if (!bash) skip('release.yml: the version check and the publish step', 'needs bash');
+  else await t('release.yml: one whole version, and no release under a tag at another commit', () => {
+    const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8').split('\n');
+    const step = (marker) => {   // the "run: |" block after the line with marker
+      let i = yml.findIndex((l) => l.includes(marker));
+      while (!/^\s*run: \|$/.test(yml[i])) i++;
+      const pad = /^\s*/.exec(yml[++i])[0], out = [];
+      for (; i < yml.length && (yml[i].startsWith(pad) || !yml[i].trim()); i++) out.push(yml[i].slice(pad.length));
+      return out.join('\n');
+    };
+    const sh = (script, env) => spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8', timeout: 30000, env: Object.assign({}, process.env, env) });
+    const outFile = path.join(TMP, 'gh-output');
+    const check = (v) => {
+      fs.writeFileSync(outFile, '');
+      const r = sh(step('- id: v').replace('${{ inputs.dry_run }}', 'true'), { INPUT_VERSION: v, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_OUTPUT: outFile });
+      return r.status === 0 ? fs.readFileSync(outFile, 'utf8') : null;
+    };
+    assert.strictEqual(check('v1.5.0'), 'version=1.5.0\ntag=v1.5.0\npublish=false\n');
+    assert(check('1.5.0-rc.1'));
+    for (const v of ['1.5', '1.5.0 x', '1.5.0-$(id)', '1.5.0\npublish=true', 'publish=true\n1.5.0']) assert.strictEqual(check(v), null, JSON.stringify(v));
+
+    const A = 'a'.repeat(40), B = 'b'.repeat(40);
+    const publish = (tagAt, exists = false) => sh(`gh() { [ "$2" != view ] || return ${exists ? 0 : 1}; echo "gh $*"; }\ngit() { ${tagAt ? `printf '%s\\trefs/tags/x\\n' ${tagAt}` : ':'}; }\n` + step('- name: Create or update the release'),
+      { TAG: 'v1.5.0', VERSION: '1.5.0', GITHUB_SHA: A });
+    let r = publish('');
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert(/^gh release create v1\.5\.0 .*nodesignal-release\.json --target a{40} /m.test(r.stdout), 'created with its files, so never public without them: ' + r.stdout);
+    r = publish(`${B} ${A}`, true);   // an annotated tag, then the commit it points at
+    assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert(/^gh release upload v1\.5\.0 --clobber /m.test(r.stdout));
+    r = publish(B);
+    assert.strictEqual(r.status, 1); assert(/exists at another commit/.test(r.stdout) && !/^gh /m.test(r.stdout), r.stdout);
+  });
+
   fs.rmSync(TMP, { recursive: true, force: true });
   console.log(failed ? `\n${failed} failed, ${passed} passed` : `\nall passed (${passed}${skipped ? `, ${skipped} skipped` : ''})`);
   process.exit(failed ? 1 : 0);

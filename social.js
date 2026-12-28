@@ -38,6 +38,10 @@ const FP_RE = /^[0-9a-f]{32}$/;
 const ID_RE = /^[0-9a-f]{32}$/;
 const ONION_RE = /^[a-z2-7]{56}\.onion$/;
 const HOST_RE = /^[A-Za-z0-9.:\-[\]]{1,255}$/;
+// RegExp.test() turns its argument into a string first, so ["aa..."] passes
+// FP_RE and an object without a usable toString throws. Fields that came from
+// JSON are checked with this instead.
+const isHex32 = (s) => typeof s === 'string' && FP_RE.test(s);
 
 /* ---- keys ---- */
 // From a random seed, not generateKeyPairSync, which can deadlock on Node 18
@@ -85,6 +89,14 @@ function pubKeyObj(pubB64) {
 const isPub = (s) => typeof s === 'string' && s.length === 44 && Buffer.from(s, 'base64').length === 32
   && Buffer.from(s, 'base64').toString('base64') === s && !smallOrder(Buffer.from(s, 'base64'));
 
+// A signature is exactly 88 characters of canonical base64. Buffer.from()
+// skips whatever is not base64, so checking only the decoded length let any
+// peer pad a valid signature with tens of kilobytes of junk. The signature is
+// not part of the id, so the padded copy passed for the original, was stored
+// in its place and was handed on.
+const isSig = (s) => typeof s === 'string' && s.length === 88 && Buffer.from(s, 'base64').length === 64
+  && Buffer.from(s, 'base64').toString('base64') === s;
+
 /* A signing key belongs to one Noise identity: its holder signs this label
    with the fingerprint in it, and a hello (sealed mail, an introduction)
    carries the signature. Without it anyone could announce another
@@ -94,10 +106,10 @@ const isPub = (s) => typeof s === 'string' && s.length === 44 && Buffer.from(s, 
 const bindLabel = (fp) => Buffer.from(`NodeSignal signing key of ${fp} v1`);
 const bindKey = (key, fp) => crypto.sign(null, bindLabel(fp), key.priv).toString('base64');
 function checkBinding(pub, sig, fp) {
-  if (!isPub(pub) || typeof fp !== 'string' || !FP_RE.test(fp) || typeof sig !== 'string' || sig.length !== 88) return false;
-  const k = pubKeyObj(pub), s = Buffer.from(sig, 'base64');
-  if (!k || s.length !== 64) return false;
-  try { return crypto.verify(null, bindLabel(fp), k, s); } catch { return false; }
+  if (!isPub(pub) || !isHex32(fp) || !isSig(sig)) return false;
+  const k = pubKeyObj(pub);
+  if (!k) return false;
+  try { return crypto.verify(null, bindLabel(fp), k, Buffer.from(sig, 'base64')); } catch { return false; }
 }
 
 /* ---- canonical JSON: sorted keys, no whitespace ---- */
@@ -110,10 +122,11 @@ const bodyOf = (o) => { const b = Object.assign({}, o); delete b.sig; return b; 
 const idOf = (o) => crypto.createHash('sha256').update(canonical(bodyOf(o))).digest('hex').slice(0, 32);
 
 // Keep newlines and tabs; drop every other control character (the same rule
-// as private messages).
+// as private messages). Trimmed again after the cut: a blank left at the end
+// by it made the item fail its own check in verify().
 const cleanText = (s, max) => (typeof s === 'string'
-  ? s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, max) : '');
-const cleanLine = (s, max) => (typeof s === 'string' ? s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, max) : '');
+  ? s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, max).trim() : '');
+const cleanLine = (s, max) => (typeof s === 'string' ? s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, max).trim() : '');
 
 function sign(key, body) {
   const b = bodyOf(body);
@@ -124,21 +137,22 @@ function sign(key, body) {
 
 /* ---- the kinds ---- */
 // What each kind must contain, beyond k, v, a (author key), ts and sig.
+const isNick = (s) => typeof s === 'string' && s.length <= NICK_MAX && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(s);
 const KINDS = {
   // a post on the author's public feed
-  post: (o) => FP_RE.test(o.fp) && typeof o.text === 'string' && o.text.length >= 1 && o.text.length <= POST_MAX && cleanText(o.text, POST_MAX) === o.text
-    && typeof o.nick === 'string' && o.nick.length <= NICK_MAX,
+  post: (o) => isHex32(o.fp) && typeof o.text === 'string' && o.text.length >= 1 && o.text.length <= POST_MAX && cleanText(o.text, POST_MAX) === o.text
+    && isNick(o.nick),
   // a room: id = hash of creator key, name and nonce, so nobody can claim another room's id
-  roomdef: (o) => ID_RE.test(o.room) && typeof o.name === 'string' && o.name.length >= 1 && o.name.length <= ROOM_NAME_MAX
-    && cleanLine(o.name, ROOM_NAME_MAX) === o.name && /^[0-9a-f]{32}$/.test(o.nonce) && o.room === roomIdOf(o.a, o.name, o.nonce),
+  roomdef: (o) => isHex32(o.room) && typeof o.name === 'string' && o.name.length >= 1 && o.name.length <= ROOM_NAME_MAX
+    && cleanLine(o.name, ROOM_NAME_MAX) === o.name && isHex32(o.nonce) && o.room === roomIdOf(o.a, o.name, o.nonce),
   // "I am in this room, and this is how to reach me"
-  member: (o) => ID_RE.test(o.room) && FP_RE.test(o.fp) && typeof o.nick === 'string' && o.nick.length <= NICK_MAX
+  member: (o) => isHex32(o.room) && isHex32(o.fp) && isNick(o.nick)
     && (o.host === undefined || (typeof o.host === 'string' && HOST_RE.test(o.host)))
     && (o.port === undefined || (Number.isInteger(o.port) && o.port > 0 && o.port < 65536))
     && (o.left === undefined || o.left === true),
   // a message in a room
-  roommsg: (o) => ID_RE.test(o.room) && FP_RE.test(o.fp) && typeof o.text === 'string' && o.text.length >= 1 && o.text.length <= ROOM_MSG_MAX
-    && cleanText(o.text, ROOM_MSG_MAX) === o.text && typeof o.nick === 'string' && o.nick.length <= NICK_MAX,
+  roommsg: (o) => isHex32(o.room) && isHex32(o.fp) && typeof o.text === 'string' && o.text.length >= 1 && o.text.length <= ROOM_MSG_MAX
+    && cleanText(o.text, ROOM_MSG_MAX) === o.text && isNick(o.nick),
 };
 const roomIdOf = (a, name, nonce) => crypto.createHash('sha256').update(`nodesignal room v1\n${a}\n${name}\n${nonce}`).digest('hex').slice(0, 32);
 
@@ -154,6 +168,11 @@ const ALLOWED = {
 // Own properties only: a kind such as "__proto__", "constructor" or
 // "toString" would otherwise find something on Object.prototype.
 const has = (obj, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(obj, k);
+// Posts and room messages older than keepMs are refused. Rooms and membership
+// entries have no age limit: an entry is signed once, when its author joins,
+// so with one a room older than 30 days could no longer be joined (the
+// newcomer refused the inviter's own entry, and with it every message).
+const AGELESS = new Set(['roomdef', 'member']);
 function verify(o, now = Date.now(), { keepMs = KEEP_MS } = {}) {
   if (!o || typeof o !== 'object' || Array.isArray(o)) return { ok: false, error: 'not an object' };
   if (!has(ALLOWED, o.k) || !has(KINDS, o.k)) return { ok: false, error: 'unknown kind' };
@@ -161,8 +180,8 @@ function verify(o, now = Date.now(), { keepMs = KEEP_MS } = {}) {
   for (const key of Object.keys(o)) if (!allowed.includes(key)) return { ok: false, error: 'unexpected field ' + key.slice(0, 20) };
   if (o.v !== 1) return { ok: false, error: 'unsupported version' };
   if (!isPub(o.a)) return { ok: false, error: 'bad author key' };
-  if (!Number.isInteger(o.ts) || o.ts > now + FUTURE_MS || (o.k !== 'roomdef' && o.ts < now - keepMs)) return { ok: false, error: 'out of time range' };
-  if (typeof o.sig !== 'string' || Buffer.from(o.sig, 'base64').length !== 64) return { ok: false, error: 'bad signature' };
+  if (!Number.isInteger(o.ts) || o.ts > now + FUTURE_MS || (!AGELESS.has(o.k) && o.ts < now - keepMs)) return { ok: false, error: 'out of time range' };
+  if (!isSig(o.sig)) return { ok: false, error: 'bad signature' };
   if (!KINDS[o.k](o)) return { ok: false, error: 'malformed ' + o.k };
   const key = pubKeyObj(o.a);
   let good = false;
@@ -235,13 +254,14 @@ function createStore(opts = {}) {
     if (!mine && theirs.filter(([, p]) => p.o.ts > o.ts - 864e5 && p.o.ts <= o.ts + 864e5).length >= L.maxPerAuthorDay)
       return { status: 'rejected', error: 'too many posts from this author in a day' };
     put(v.id, { o, at: now, via, hops: Math.max(0, Math.min(9, hops | 0)) });
-    // per author: oldest first out
+    // per author: oldest first out, which can be the one that just came in
     if (theirs.length + 1 > L.maxPerAuthor) {
-      let old = null;
-      for (const [x, p] of theirs) if (!old || p.o.ts < old[1].o.ts) old = [x, p];
-      if (old) drop(old[0]);
+      let old = [v.id, posts.get(v.id)];
+      for (const [x, p] of theirs) if (p.o.ts < old[1].o.ts) old = [x, p];
+      drop(old[0]);
     }
     if (posts.size > L.maxPosts) trimPosts(keepAuthors);
+    if (!posts.has(v.id)) return { status: 'rejected', error: 'older than the posts kept' };
     return { status: 'new', id: v.id };
   }
   /* Over the cap: drop the oldest forwarded posts, never our own. In
@@ -267,8 +287,10 @@ function createStore(opts = {}) {
     return [...posts.entries()].filter(([, p]) => p.o.ts < before && (!filter || filter(p)))
       .sort((x, y) => y[1].o.ts - x[1].o.ts).slice(0, limit).map(([id, p]) => Object.assign({ id }, p));
   }
+  // since: when they reached US, not when they were written. A post that took
+  // a day to get here is news to whoever asks for what came since an hour ago.
   function postsSince(since, filter, limit = 100) {
-    return [...posts.entries()].filter(([, p]) => p.o.ts > since && (!filter || filter(p)))
+    return [...posts.entries()].filter(([, p]) => p.at > since && (!filter || filter(p)))
       .sort((x, y) => x[1].o.ts - y[1].o.ts).slice(-limit).map(([id, p]) => Object.assign({ id }, p));
   }
   function removeAuthor(a) { for (const id of [...(byAuthor.get(a) || [])]) if (posts.get(id).via !== null) drop(id, false); }
@@ -294,29 +316,54 @@ function createStore(opts = {}) {
     if (!r) return { status: 'rejected', error: 'unknown room' };
     const have = r.members.get(o.a);
     if (have && have.ts >= o.ts) return { status: 'dup' };
-    if (!have && r.members.size >= L.maxMembers) return { status: 'rejected', error: 'room is full' };
+    if (!have && r.members.size >= L.maxMembers) {
+      // An entry of someone who left is kept so that an older copy cannot
+      // bring them back, but it must not keep people out: the oldest goes.
+      let gone = null;
+      if (!o.left) for (const m of r.members.values()) if (m.left && (!gone || m.ts < gone.ts)) gone = m;
+      if (!gone) return { status: 'rejected', error: 'room is full' };
+      r.members.delete(gone.a);
+    }
     r.members.set(o.a, o);
     return { status: have ? 'updated' : 'new' };
   }
   function addRoomMsg(o, { now = Date.now(), via = null } = {}) {
-    const v = verify(o, now, L);
-    if (!v.ok || o.k !== 'roommsg') return { status: 'rejected', error: v.error || 'not a room message' };
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return { status: 'rejected', error: 'not an object' };
+    // The cheap checks first, as for posts: every sync repeats the last hour,
+    // and a message we hold, or one from a non-member, costs no signature check.
     const r = rooms.get(o.room);
     if (!r) return { status: 'rejected', error: 'unknown room' };
     const m = r.members.get(o.a);
     if (!m || m.left) return { status: 'rejected', error: 'not a member of this room' };
-    if (r.msgs.has(v.id)) return { status: 'dup', id: v.id };
-    r.msgs.set(v.id, { o, at: now, via });
-    if (r.msgs.size > L.maxRoomMsgs) {
-      const oldest = [...r.msgs.entries()].sort((x, y) => x[1].o.ts - y[1].o.ts)[0];
-      r.msgs.delete(oldest[0]);
+    let id;
+    try { id = idOf(o); } catch { return { status: 'rejected', error: 'not an object' }; }
+    if (r.msgs.has(id)) return { status: 'dup', id };
+    const v = verify(o, now, L);
+    if (!v.ok || o.k !== 'roommsg') return { status: 'rejected', error: v.error || 'not a room message' };
+    r.msgs.set(id, { o, at: now, via });
+    if (r.msgs.size > L.maxRoomMsgs) r.msgs.delete(roomMsgToDrop(r));
+    if (!r.msgs.has(id)) return { status: 'rejected', error: 'older than the messages kept' };
+    return { status: 'new', id };
+  }
+  /* Over the cap: the oldest message of whoever has the most in the room, so
+     a member who floods it pushes out their own messages, and everybody else
+     keeps at least an equal share. Dropping the oldest of all let one member
+     erase the room's history. */
+  function roomMsgToDrop(r) {
+    const by = new Map();              // author -> { n, id and ts of the oldest }
+    for (const [id, m] of r.msgs) {
+      const a = by.get(m.o.a);
+      if (!a) by.set(m.o.a, { n: 1, id, ts: m.o.ts });
+      else { a.n++; if (m.o.ts < a.ts) { a.id = id; a.ts = m.o.ts; } }
     }
-    return { status: 'new', id: v.id };
+    let most = null;
+    for (const a of by.values()) if (!most || a.n > most.n || (a.n === most.n && a.ts < most.ts)) most = a;
+    return most.id;
   }
   function roomMsgs(room, { since = 0, limit = 200 } = {}) {
     const r = rooms.get(room);
     if (!r) return [];
-    return [...r.msgs.entries()].filter(([, m]) => m.o.ts > since).sort((x, y) => x[1].o.ts - y[1].o.ts)
+    return [...r.msgs.entries()].filter(([, m]) => m.at > since || !since).sort((x, y) => x[1].o.ts - y[1].o.ts)
       .slice(-limit).map(([id, m]) => Object.assign({ id }, m));
   }
   const room = (id) => rooms.get(id) || null;
@@ -343,14 +390,14 @@ function createStore(opts = {}) {
   function load(j) {
     if (!j || typeof j !== 'object') return;
     for (const p of Array.isArray(j.posts) ? j.posts : []) {
-      if (!p || !p.o || p.o.k !== 'post' || !isPub(p.o.a) || !KINDS.post(p.o)) continue;
+      if (!p || !p.o || p.o.k !== 'post' || !isPub(p.o.a) || !isSig(p.o.sig) || !KINDS.post(p.o)) continue;
       put(idOf(p.o), { o: p.o, at: Number(p.at) || 0, via: typeof p.via === 'string' && FP_RE.test(p.via) ? p.via : (p.via === null ? null : 'unknown'), hops: Number(p.hops) || 0 });
     }
     for (const r of Array.isArray(j.rooms) ? j.rooms : []) {
-      if (!r || !r.def || r.def.k !== 'roomdef' || !isPub(r.def.a) || !KINDS.roomdef(r.def)) continue;
+      if (!r || !r.def || r.def.k !== 'roomdef' || !isPub(r.def.a) || !isSig(r.def.sig) || !KINDS.roomdef(r.def)) continue;
       const room = { def: r.def, joined: r.joined === true, members: new Map(), msgs: new Map() };
-      for (const m of Array.isArray(r.members) ? r.members : []) if (m && m.k === 'member' && isPub(m.a) && KINDS.member(m) && m.room === r.def.room) room.members.set(m.a, m);
-      for (const m of Array.isArray(r.msgs) ? r.msgs : []) if (m && m.o && m.o.k === 'roommsg' && isPub(m.o.a) && KINDS.roommsg(m.o) && m.o.room === r.def.room) room.msgs.set(idOf(m.o), { o: m.o, at: Number(m.at) || 0, via: m.via || null });
+      for (const m of Array.isArray(r.members) ? r.members : []) if (m && m.k === 'member' && isPub(m.a) && isSig(m.sig) && KINDS.member(m) && m.room === r.def.room) room.members.set(m.a, m);
+      for (const m of Array.isArray(r.msgs) ? r.msgs : []) if (m && m.o && m.o.k === 'roommsg' && isPub(m.o.a) && isSig(m.o.sig) && KINDS.roommsg(m.o) && m.o.room === r.def.room) room.msgs.set(idOf(m.o), { o: m.o, at: Number(m.at) || 0, via: m.via || null });
       rooms.set(r.def.room, room);
     }
   }

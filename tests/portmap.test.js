@@ -165,7 +165,7 @@ async function startNatpmp(cfg = {}) {
       r[0] = 0; r[1] = 130; r.writeUInt16BE(0, 2); r.writeUInt32BE(gw.epoch, 4);
       r.writeUInt16BE(internal, 8);
       r.writeUInt16BE(life === 0 ? 0 : (gw.assignPort || ext), 10);
-      r.writeUInt32BE(life === 0 ? 0 : Math.min(life, 3600), 12);
+      r.writeUInt32BE(life === 0 ? 0 : cfg.grant || Math.min(life, 3600), 12);
       udp.send(r, rinfo.port, rinfo.address);
     }
   });
@@ -263,6 +263,85 @@ test('parseSoapResponse returns values, faults, and rejects junk', () => {
   assert.throws(() => portmap.parseSoapResponse('<html>404</html>', 'AddPortMapping'), /malformed/);
   assert.throws(() => portmap.parseSoapResponse('<s:Envelope><s:Body></s:Body></s:Envelope>', 'AddPortMapping'), /no AddPortMappingResponse/);
   assert.throws(() => portmap.parseSoapResponse('<s:Envelope>' + 'x'.repeat(300 * 1024)), /too large/);
+});
+
+test('hostile XML is read in linear time (one 256 KB reply used to freeze the daemon for nine seconds)', () => {
+  // openings that never close: with a pattern that runs from each of them to
+  // the end of the text, the time grows with the square of the length
+  const fill = (x) => x.repeat(Math.floor((portmap.MAX_BODY - 200) / x.length));
+  const root = (x) => `<root>${x}</root>`, soap = (x) => `<s:Envelope>${x}`;
+  const R = 'GetExternalIPAddressResponse';
+  const cases = [
+    ...['<!--', '<![CDATA[', '<!', '<!---->'].map((x) => ['desc', root(fill(x))]),
+    ...['<service>', '<service ', '<serviceType ', '<root ', '</root ', '<a:', '<URLBase ', '<service><serviceType ', '<!--x--><![CDATA['].map((x) => ['desc', root(fill(x))]),
+    ['desc', '<root></root' + fill(' ')], ['desc', '<' + fill('a')], ['desc', root(`<service>${fill('<controlURL ')}</service>`)],
+    ...['<!--', `<${R}>`, `<${R} `, '<Fault><errorCode ', '<errorDescription '].map((x) => ['soap', soap('<Fault>' + fill(x))]),
+    ...['<!--', `<${R}>`, `<${R} `].map((x) => ['soap', soap(fill(x))]),
+    ...['<a>', '<a ', '<a:', '</a ', ' ', 'a'].map((x) => ['soap', soap(`<${R}><b${fill(x)}</${R}>`)]),
+  ];
+  for (const [kind, xml] of cases) {
+    assert(xml.length <= portmap.MAX_BODY, 'the case would be refused for its size');
+    const t0 = Date.now();
+    try { if (kind === 'desc') portmap.parseDeviceDescription(xml, 'http://192.0.2.1/'); else portmap.parseSoapResponse(xml, 'GetExternalIPAddress'); } catch { /* refused is fine */ }
+    const took = Date.now() - t0;
+    assert(took < 1000, `${kind} ${xml.slice(0, 40)}... took ${took} ms`);
+  }
+});
+
+test('XML: comments, CDATA, attributes and repeated elements read as before', () => {
+  const svc = (type, url) => `<service a="1"><serviceType>urn:schemas-upnp-org:service:${type}:1</serviceType><controlURL >${url}</controlURL></service >`;
+  const d = portmap.parseDeviceDescription(`<!DOCTYPE x><u:root xmlns:u="y"><!-- a <service> --><service/><!---->${svc('Layer3Forwarding', '/a')}` +
+    `${svc('WANPPPConnection', '<![CDATA[/ppp?x=1&y=<2>]]>')}${svc('WANIPConnection', '/ip')}</u:root><!-- never closed`, 'http://192.0.2.1:5000/d.xml');
+  assert.deepStrictEqual(d.candidates.map((c) => c.controlURL), ['http://192.0.2.1:5000/ip', 'http://192.0.2.1:5000/ppp?x=1&y=%3C2%3E']);
+  assert.deepStrictEqual(portmap.parseSoapResponse('<s:Envelope><s:Body><m:XResponse><A>1</A><!-- <A>2</A> --><B><![CDATA[a<b]]></B><C x="1" /></m:XResponse></s:Body></s:Envelope>'),
+    { A: '1', B: 'a<b', C: '' });
+  // each WAN service listed costs a request, so only the first few are tried
+  const many = portmap.parseDeviceDescription(`<root>${svc('WANIPConnection', '/x').repeat(500)}</root>`, 'http://192.0.2.1/');
+  assert(many.candidates.length <= 8, many.candidates.length + ' services would be asked in turn');
+});
+
+test('SSDP LOCATION: the sender or a local address; loopback only from this machine', () => {
+  const at = (h) => `http://${h}/rootDesc.xml`;
+  assert.strictEqual(portmap.locationHost(at('192.168.1.1:5000'), '192.168.1.1'), '192.168.1.1');
+  assert.strictEqual(portmap.locationHost(at('203.0.113.5'), '203.0.113.5'), '203.0.113.5');
+  assert.strictEqual(portmap.locationHost(at('10.0.0.1'), '192.168.1.1'), '10.0.0.1');
+  assert.strictEqual(portmap.locationHost(at('127.0.0.1:5000'), '127.0.0.1'), '127.0.0.1');
+  assert.strictEqual(portmap.locationHost(at('[::1]:5000'), '127.0.0.1'), '::1');
+  for (const h of ['127.0.0.1:8332', '127.1:8332', '127.9.9.9', '2130706433', '0x7f.1', '[::1]:8332', 'localhost:8332', 'localhost', '203.0.113.6', 'example.com']) {
+    assert.strictEqual(portmap.locationHost(at(h), '192.168.1.66'), null, h);
+  }
+  for (const u of ['https://192.168.1.1/', 'file:///etc/passwd', 'nonsense', '']) assert.strictEqual(portmap.locationHost(u, '192.168.1.1'), null, u);
+});
+
+test('a flood of SSDP replies: only a few gateways are tried', async () => {
+  const got = new Set();
+  const server = http.createServer((req, res) => { got.add(req.url); res.writeHead(404); res.end(); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const udp = dgram.createSocket('udp4');
+  let sent = 0;
+  udp.on('message', (msg, rinfo) => {
+    for (let i = 0; i < 20 && sent < 60; i++) {
+      udp.send(`HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://127.0.0.1:${server.address().port}/${sent++}\r\n\r\n`, rinfo.port, rinfo.address);
+    }
+  });
+  await new Promise((r) => udp.bind(0, '127.0.0.1', r));
+  cleanup.push(() => { try { udp.close(); } catch {} server.close(); });
+  await assert.rejects(portmap.map({ internalPort: 8788, methods: ['upnp'], ssdpAddress: '127.0.0.1', ssdpPort: udp.address().port, timeoutMs: 1000 }), /HTTP 404/);
+  assert(got.size >= 1 && got.size <= 8, got.size + ' gateways were asked');
+});
+
+test('text from the network reaches the log and the error on one line, without terminal escapes', async () => {
+  const igd = await startIgd();
+  igd.handlers.AddPortMapping = () => ({ status: 500, body: soapFault(501, 'no&#27;[2J&#10;00:00:00  a forged log line&#x9b;') });
+  const logs = [];
+  const e = await portmap.map(igd.opts({ log: (m) => logs.push(m) })).catch((x) => x);
+  assert(/UPnP error 501 no \[2J 00:00:00/.test(e.message), JSON.stringify(e.message));
+  const bad = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+  for (const x of [e.message, ...e.attempts.map((a) => a.message), ...logs]) assert(!bad.test(x), JSON.stringify(x));
+  // and it has a length limit
+  const big = await startIgd({ desc: () => `<root><service><serviceType>${'z'.repeat(100000)}</serviceType></service></root>` });
+  const e2 = await portmap.map(big.opts()).catch((x) => x);
+  assert(/not an internet gateway/.test(e2.message) && e2.message.length < 1100, 'error of ' + e2.message.length + ' characters');
 });
 
 test('parseProcNetRoute picks the lowest-metric default gateway', () => {
@@ -549,6 +628,19 @@ test('controller maps, renews, recovers from failure, and stop() deletes once', 
   const n = igd.calls.length;
   await sleep(300);
   assert.strictEqual(igd.calls.length, n, 'no activity after stop');
+});
+
+test('controller: a lease of years does not turn into a renew loop', async () => {
+  // half of 2^32-1 seconds is more milliseconds than setTimeout holds, and it
+  // then fires at once: 1,500 requests and log lines a second
+  const gw = await startNatpmp({ grant: 0xffffffff });
+  const ctl = portmap.start(gw.opts());
+  await until(() => ctl.status().state === 'mapped', 3000, 'mapped');
+  await sleep(300);
+  const n = gw.reqs.length, wait = ctl.status().nextRenew - Date.now();
+  await ctl.stop();
+  assert.strictEqual(n, 2, n + ' requests: address and mapping were expected, once each');
+  assert(wait > 3600e3 && wait <= 24 * 3600e3, 'next renewal in ' + wait + ' ms');
 });
 
 test('controller conflict uses the longest backoff', async () => {

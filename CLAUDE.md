@@ -49,8 +49,10 @@ require breaking one, stop and ask.
 10. The web console is this machine's only (decided Oct 2026): it binds
    127.0.0.1 and nothing else (`--bind` applies to the peer port only),
    accepts Host `localhost:<web-port>` / `127.0.0.1:<web-port>` only
-   (DNS rebinding), refuses any other Origin, and every state-changing
-   WebSocket op needs the per-launch `ACTION_TOKEN` that the daemon writes
+   (DNS rebinding; it does NOT stop a client that writes the Host header
+   itself, so port 8789 must never be on an onion or behind a proxy, and no
+   installer text may suggest it), refuses any other Origin, and every
+   state-changing WebSocket op needs the per-launch `ACTION_TOKEN` that the daemon writes
    into the page it serves (`<meta name="ns-action-token">`). Only `hello`
    and `ping` are exempt. Never add a remote web bind; remote access is an
    SSH tunnel with the same port. `tests/websecurity.test.js` guards this.
@@ -118,6 +120,8 @@ docs, and commit messages.
 
 1. **Never touch the Bitcoin P2P protocol for messaging.** The only P2P
    traffic is the read-only identify handshake on 8333.
+   NodeSignal is a second layer: Bitcoin's peer list and user agents say who
+   is there, NodeSignal's own connections carry the messages.
 2. **RPC is read-only and minimal.** Exactly three methods:
    `getpeerinfo`, `getnetworkinfo`, `getblockchaininfo`. Never add wallet
    calls. Pruned nodes must keep working, so never add a call that needs
@@ -162,7 +166,7 @@ From another computer: `ssh -L 8789:127.0.0.1:8789 <node>`.
 | File | Role |
 |---|---|
 | `nodesignald.js` | The daemon. RPC discovery, identify, messaging, web server. |
-| `noise.js` | Noise_XX_25519_ChaChaPoly_SHA256 (v3, standard, test-vector checked) plus the v1.2 handshake as `noise.legacy` for one release. |
+| `noise.js` | Noise_XX_25519_ChaChaPoly_SHA256 (v3, standard, test-vector checked). The v1.2 handshake was removed in 1.5. |
 | `store.js` | History at rest: scrypt passphrase vault + X25519 sealed boxes per message. |
 | `portmap.js` | Opt-in UPnP IGD / NAT-PMP port mapping. |
 | `torcontrol.js` | (1.4) Tor control client: SAFECOOKIE/COOKIE/password auth and ADD_ONION, so the daemon makes its own onion service. |
@@ -172,7 +176,7 @@ From another computer: `ssh -L 8789:127.0.0.1:8789 <node>`.
 | `qr.js` | (1.4) QR encoder (checked against python-qrcode and ZXing) and SVG output, for contact links. |
 | `updater.js` + `release-keys.json` | (1.4) Update check against GitHub Releases, signed release manifests (Ed25519), verified downloads. `release-keys.json` lists the keys a copy trusts; `tools/release-key.js` and `tools/release-manifest.js` make and sign them. |
 | `nodeps.js` | Static file server + RFC 6455 WebSocket server, stdlib only. |
-| `nodesignal.html` | **Operator console.** Real data only. Goes on a node. Self-contained: its fonts are embedded (licences in `LICENSE-fonts.txt`, shipped via `files.json`), and the daemon serves it with a Content-Security-Policy that allows no other server, so never add a CDN, web font or external script. |
+| `nodesignal.html` | **Operator console.** Real data only. Goes on a node. Redesigned in 1.5 (section 4). One inline `<script>` that the daemon lets in with a nonce per response, so no inline handlers: a control says `data-do="name"` and the function is `ACT.name` (`tests/console.test.js` checks that every name exists). Self-contained: its fonts are embedded (licences in `LICENSE-fonts.txt`, shipped via `files.json`), and the daemon serves it with a Content-Security-Policy that allows no other server, so never add a CDN, web font or external script. |
 | `nodesignal-demo.html` | **Retired.** Removed from the tree in `2d479c6`; the maintainer considers it obsolete. Do not restore it. The demo-only rules below apply only if it ever returns. |
 | `packaging/` | One-download installers. `files.json` is THE list of program files (update it when adding a module). `build-sea.js` + `windows/sea-main.js` build `NodeSignal-Setup-windows-x64.exe` (Node SEA; `windows/win-resources.js` and `windows/make-icon.js` give it its version resource and icon at build time); `deb/` builds `nodesignal-linux-{amd64,arm64}.deb` with the official Node binary. Both require a Bitcoin node. |
 | `setup-core.js` + `cli.js` | Shared node detection / RPC check / config / uacomment and rpcauth editing, and the `nodesignal` command (status, advertise, port-mapping, rpc-access, setup). |
@@ -208,13 +212,16 @@ command line), `--rpc-conf`, `--tor-proxy`, `--tor-all`,
 `--public-host`, `--no-update-check` (config `"update-check": false`),
 `--update-repo`, `--mailbox` and `--discoverable` (defaults; the console's
 settings in state.json win). Tests pass `--onion off --no-update-check`.
+`--handshake-ms` is for tests.
 
 Peer protocol (v3): length-prefixed frames, Noise XX handshake (msg1 32
-bytes; a 44-byte msg1 is the v1.2 handshake), then JSON frames `hello`,
-`msg` {id, ts, text}, `ack` {id}, `ping`/`pong`. 1.4 adds to `hello`:
+bytes), then JSON frames `hello`, `msg` {id, ts, text}, `ack` {id},
+`ping`/`pong`. 1.4 adds to `hello`:
 `caps` (`social1`, `rooms1`, `mbox1`, `who1`), `sk` (Ed25519 signing key),
-`onion`, `pub` (public-host), `mbox` (offers a mailbox), `mbx` (its own
-mailboxes), `disc` (introductions on). New frames, sent only to peers whose
+`onion`, `mbox` (offers a mailbox), `mbx` (its own mailboxes), `disc`
+(introductions on). 1.5 dropped `pub` and cut `node` to ua, impl, version,
+declared, height, network and pruned: never put an address of the node, its
+peer count or its pruning height in a hello. New frames, sent only to peers whose
 caps list them (older daemons ignore unknown frames): `feed-req`/`posts`,
 `room-req`/`room-state`/`room-items`/`room-err`, `who-req`/`who`,
 `mb-reg`/`mb-reg-ok`/`mb-reg-err`, `mb-put`/`mb-put-ok`/`mb-put-err`,
@@ -230,7 +237,7 @@ it again on demand. Rules from the pre-release review (keep them):
   from someone else's word (a room member, a mailbox, an introduction) as
   `peer:<fp>`, with the named address kept as `c.addr`, a dial target where
   the pinned key must answer. All use the full 32-hex fingerprint. `onion`
-  is kept as `c.onion` and dialled through Tor; `pub` files nothing. Only
+  is kept as `c.onion` and dialled through Tor. Only
   the operator's own actions (contact.add, a room link, an accepted
   introduction) file a contact under an address. Never pin a key onto an
   existing record, never identify (:8333) a host a peer merely claimed.
@@ -246,6 +253,49 @@ it again on demand. Rules from the pre-release review (keep them):
   65519 bytes); `who` and `mb-items` carry `more: true` on all but the last
   frame, and `room-state` may hold only some members, the rest following
   as `room-items`.
+
+1.5, the path from Bitcoin to a delivered message (`tests/overlay.test.js`
+runs all of it):
+- **Auto-link** (`found`, `foundTick`, `callFound`): a peer in getpeerinfo
+  whose user agent carries `nodesignal`, `nodesignal@<port>`,
+  `nodesignal@<onion id>` or `nodesignal@<onion id>-<port>` is called with a
+  hello marked `probe: true`. No message, no contact on either side; the
+  answer (key, nick, offers a relay) is kept in memory and shown. A key counts
+  as found at an address only when it answered OUR call there (`f.own`): a
+  user agent can name anybody's onion. Setting
+  `autolink`, default: on while our own node advertises. The first message to
+  such a peer pins the key that answered (`pinnedBy: 'found'`).
+- **uacomment**: never write a `:` there. bitcoind refuses to START on
+  anything but letters, digits, spaces and `.,;-_?@`.
+- **Relays** (called mailbox in code and config, relay in the console): cap
+  `mbox2` means "takes deposits without a sender". `depositAt` connects with a
+  key used once and sends `mb-put` as its first frame, no hello. The sealed
+  JSON is padded to 1, 2, 4... KB. Relays of 1.4 (no `v: 2` in their `mbx`
+  entry) still get the named way; never fall back from private to named.
+- **Contact links** may carry `pk` (the raw public key, which must match `fp`)
+  and the relay as `rh`, `rp`, `rf`, `rv`. Without an address the host is
+  `mbox:<fp>`.
+- **Strangers** (`c.inbound`, shown as `stranger`): `chosen(c)` = the operator
+  added or wrote to it; `trusted(c)` = that plus a two-way exchange. A
+  stranger is never called, gets no receipt for a letter, and all of them
+  together keep `STRANGER_BYTES` of text.
+- **The node's proxy**: `noteNodeProxy` keeps it in `state.nodeProxy`, and
+  `useProxy(host, claimed)` decides for every dial. New outbound connections
+  must go through it. `state.nodeProxy` is a string, `false` (the node said it
+  has none) or absent (it never answered): while absent, `dial` refuses
+  public addresses (`proxyUnknown`).
+- **Whose key** (`contactFor`, `contactByKey`): a known key is that contact,
+  the operator's own record first, whatever is filed at the address.
+- **Long answers** go through `link.queue`, never a loop of `link.send`: past
+  `LINK_MAX_BUFFER` the link is dropped.
+- **Console sessions**: with a web token set, `/s/<22 characters>/` plus the
+  cookie limited to that path. `/` and `/ws` work with no token set, or with
+  `Authorization: Bearer`.
+- **Saving**: `save()` is a throttle, `saveSoon` writes and fsyncs without
+  blocking, `saveNow` is for stopping. Never go back to a debounce.
+- Rules for new code: check a fingerprint with `isFp()`, not `FP_RE.test()`
+  (an array passes the regex); send the console a contact without `msgs`
+  unless it asked for full state; end work in progress in `dropContact`.
 Either side of a link may
 send `msg`; the dialling side hangs up when idle. Outgoing message status:
 `sending` -> `delivered`, or `pending` (retrying, with `error` and
@@ -278,6 +328,19 @@ These were each decided explicitly. Do not regress them.
   breaks this; that bug happened once already.
 - Each node carries an invisible hit disc of radius `nodeR + 12`, so the
   click area scales with the circle at every zoom and peer count.
+
+**Console design (1.5)**
+- Two layers, one colour each, on every page: Bitcoin is orange, NodeSignal is
+  green, neutral greys for the rest. Do not use either colour for anything
+  else, except the implementation colours on the map. IBM Plex Sans and Mono,
+  embedded. Sentence case, plain words, no slogans, no emoji or glyph icons
+  (one inline SVG set).
+- A rail with Network, Messages, Feed, Rooms, Status and Share (a tab bar on
+  phones). The peer list beside the map holds what the map cannot say. Status
+  has three columns: Bitcoin, NodeSignal, This machine.
+- Contrast AA, visible focus, dialogs trap focus, `prefers-reduced-motion`
+  respected. Nothing scrolls sideways at 390 px.
+- Repaint only what changed (`paint`), so typing, focus and scroll survive.
 
 **Connection state**
 - **Dashed line:** a node peer, or a contact who has never replied.
@@ -320,8 +383,7 @@ status table. Keep it current whenever security changes.
 - Noise-XX handshake replaced the shared PIN: mutual authentication, forward
   secrecy, persistent X25519 identity per daemon. Since v1.3 it is the
   standard Noise_XX_25519_ChaChaPoly_SHA256, checked against the cacophony and
-  snow vectors (`tests/noise.test.js`). v1.2 peers are still answered in
-  1.4.0; remove `noise.legacy` and the v2 branches in 1.5 (item 6b).
+  snow vectors (`tests/noise.test.js`). v1.2 peers are no longer answered.
 - TOFU key pinning. A changed key is REJECTED with a red banner and held as
   `pendingFp` until the operator accepts it (echoing the exact fingerprint)
   or keeps the old one.
@@ -346,9 +408,9 @@ status table. Keep it current whenever security changes.
   for inbound. Both halves are required.
 - Zero dependencies.
 - Web login token: Linux setup creates one (`nodesignal web-token`;
-  `off` stores an empty token that upgrades keep), optional on Windows;
-  HttpOnly SameSite=Strict session cookie also
-  authenticates the `/ws` upgrade. Never put the token in a query string.
+  `off` stores an empty token that upgrades keep), optional on Windows.
+  Session path plus HttpOnly SameSite=Strict cookie (v1.5), for the page and
+  the `/ws` upgrade. Never put the token in a query string.
 - Least RPC privilege (v1.3): own rpcauth user with an `rpcwhitelist` of the
   three methods, no cookie, dedicated `nodesignal` system user on Linux.
 - Reachability (v1.4): NodeSignal's own onion service through Tor's control
@@ -376,6 +438,9 @@ status table. Keep it current whenever security changes.
   problems, also fixed. `SECURITY-CRITIQUE.md` section 10 lists all 33 and
   what is still open. This is not the outside review below: the reviewers
   were agents run by the project.
+- Second review (v1.5): three AI reviewers over the whole code and a fourth
+  over the new code, 54 findings, all fixed (`tests/regress15.test.js` holds a
+  test for nearly every daemon finding). `SECURITY-CRITIQUE.md` section 11 lists them and what is open.
 - Never create keys with `crypto.generateKeyPairSync` (decided Oct 2026):
   on Node 18, exporting a key it made can deadlock the process (found when
   CI hung). Import random bytes as PKCS8 instead (`freshX25519` in
@@ -449,8 +514,7 @@ status table. Keep it current whenever security changes.
 5. **[DONE v1.3]** Retire the legacy v1 PIN code path.
 6. **[DONE v1.3]** Reinstall flow for TOFU ("accept new key" with both
    fingerprints shown).
-6b. **1.5:** drop `noise.legacy` and the v2 dial/answer branches (promised for
-   1.4 in 1.3's notes; 1.4.0 still answers v1.2 and its CHANGELOG says so).
+6b. **[DONE v1.5]** `noise.legacy` and the v2 dial/answer branches are gone.
 6c. **Outside review** of `nodesignald.js` + `noise.js` before calling it
    reviewed anywhere.
 7. **[DONE v1.3, stronger than planned]** The installers now write
@@ -481,7 +545,8 @@ status table. Keep it current whenever security changes.
 ### 1.4 (decided with the maintainer, Oct 2026: "do all")
 
 Toward a node-run social network, all built: NodeSignal's own onion (no
-port forwarding), the onion in `uacomment=nodesignal:<onion>`, mailboxes,
+port forwarding), the onion in the user agent (since 1.5 as
+`uacomment=nodesignal@<onion>`; 1.4.0's `:` keeps bitcoind from starting), mailboxes,
 contact links with QR codes, signed posts (two hops), topic rooms,
 same-onion proof, introductions, identity backup, signed in-app updates.
 Still open:
@@ -489,16 +554,21 @@ Still open:
   only announce updates until the maintainer runs `tools/release-key.js new`
   (RELEASING.md step 0). It must be in the release that should be updatable
   from.
-- Mailbox deposits reveal the sender's key to the mailbox; a throwaway
-  identity for deposits would hide it.
 - Several Tor peers still share one map dot (127.0.0.1); they are separate
   contacts (`tor:<fp>`).
 - From the pre-release review, still open: a room member's claimed address
-  is dialled outside Tor unless it is an onion or `--tor-all` is on (up to
-  256 such records); a trusted introducer can pair any address with any
+  is dialled outside Tor unless it is an onion, `--tor-all` is on, the node is
+  behind a proxy or NodeSignal has its own onion (up to 256 such records); a trusted introducer can pair any address with any
   key, and "add" pins it; one key can have a `tor:` conversation and one
   under an address until the operator adds it by link; records written by
   earlier 1.4 builds are not migrated (1.4 was unreleased).
+
+### 1.5 (Dec 2026: "go through all of it and make it better")
+
+The maintainer asked for a full pass: security, formatting, layout and theme,
+and proof that NodeSignal works as a second layer above Bitcoin. Built: the
+new console, auto-link, private relay deposits, relay links, the second
+security review. What is open is in `SECURITY-CRITIQUE.md` section 11.
 
 ### Open questions for the maintainer (from the v1.3 installer work)
 
@@ -526,9 +596,9 @@ Still open:
 
 ### Website handoff (do this when NodeSignal is finished, not before)
 
-Done for 1.4.0 (Oct 2026): `docs/website/HANDOFF.md` starts with what
-changed since the 1.3 handoff, and `docs/website/screenshots/` holds the
-11-image set from `shoot.js` (about 299 KB). The fixture shows a made-up
+Done for 1.5.0 (Dec 2026): `docs/website/HANDOFF.md` starts with what
+changed since the 1.4 handoff, and `docs/website/screenshots/` holds the
+11-image set from `shoot.js` (under 300 KB). The fixture shows a made-up
 newer release only in `?mode=update`, so no other image suggests a release
 that does not exist. Update both for every release the site should show.
 

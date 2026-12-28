@@ -121,10 +121,13 @@ for s in preinst postinst prerm postrm; do install -m 0755 "$HERE/$s" "$PKG/DEBI
 # md5sums, so "dpkg -V nodesignal" can show whether installed files changed
 ( cd "$PKG" && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | LC_ALL=C sort -z | xargs -0 md5sum ) > "$PKG/DEBIAN/md5sums"
 chmod 0644 "$PKG/DEBIAN/md5sums"
+# dpkg sorts 1.5.0-rc.1 AFTER 1.5.0, so apt would refuse the final release as
+# a downgrade; "~" sorts before. The program and the file names keep "-".
+DEB_VERSION="$(printf '%s' "$VERSION" | tr - '~')"
 INSTALLED_KB="$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)"
 cat > "$PKG/DEBIAN/control" <<CTRL
 Package: nodesignal
-Version: $VERSION
+Version: $DEB_VERSION
 Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_KB

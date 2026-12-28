@@ -147,7 +147,7 @@ async function countEvents(u, pred, quietMs = 1500) {
       let p = null, n = 0;
       const pid = newId();
       for (const room of rooms) for (let i = 0; i < 99; i++, n++) {
-        if (n % 60 === 0) { if (p) p.close(); p = await peer(C2, '127.0.0.48', { id: pid }); }   // a fresh link now and then (frame caps)
+        if (n % 15 === 0) { if (p) p.close(); p = await peer(C2, '127.0.0.48', { id: pid }); }   // a fresh link now and then (frame caps)
         const sk = newSk();
         p.hello({ sk: sk.pub, skp: social.bindKey(sk, p.id.fp) });
         const host = `127.0.${2 + (n >> 8)}.${n & 255}`;
@@ -294,7 +294,7 @@ async function countEvents(u, pred, quietMs = 1500) {
     const R = await trustedPeer(V, uv, '127.0.0.52');
     R.send({ t: 'mb-reg' });
     await R.next((m) => m.t === 'mb-reg-ok');
-    const x = await peer(V, '127.0.0.53');
+    const x = await trustedPeer(V, uv, '127.0.0.53');       // a stranger may leave 5 per connection
     for (let i = 0; i < 50; i++) x.send({ t: 'mb-put', to: R.id.fp, id: 'm' + i, blob: blob(11400) });
     await until(() => x.got.filter((m) => m.t === 'mb-put-ok').length === 50);
     x.close(); R.close();
@@ -321,8 +321,7 @@ async function countEvents(u, pred, quietMs = 1500) {
       const s = await peer(Q, '127.0.0.59');
       s.send({ t: 'mb-reg' });
       assert.strictEqual((await s.next((m) => m.t === 'mb-reg-ok' || m.t === 'mb-reg-err')).t, 'mb-reg-err', 'a stranger took a mailbox slot');
-      await sleep(600);
-      const f = path.join(Q.dataDir, 'state.json'), m0 = fs.statSync(f).mtimeMs;
+      const f = path.join(Q.dataDir, 'state.json'), m0 = await H.settled(f);
       for (let i = 0; i < 3; i++) s.hello();
       await sleep(600);
       assert.strictEqual(fs.statSync(f).mtimeMs, m0, 'a hello that changed nothing rewrote state.json');
