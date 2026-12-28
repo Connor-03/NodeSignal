@@ -22,16 +22,18 @@ peers that send unknown data. NodeSignal is honest about the split:
 - A changed key is rejected until you review both fingerprints and accept it
 - Optional history passphrase: message text sealed at rest, still received
   while locked
+- Your node finds other operators: your daemon calls the peers whose user
+  agent says NodeSignal and shows which of them answer (on while your own
+  node advertises, which is opt-in)
 - Messages wait and retry until delivered; only one of two operators needs
   to be reachable
-- Find other operators: peers that advertise NodeSignal in their user agent
-  are marked on the map (opt-in for your own node)
+- Relays: a contact's daemon can hold sealed messages for you while yours is
+  off. It cannot read them and is not told who wrote them
 - Bitcoin Core and Bitcoin Knots, including pruned nodes
 - No port forwarding: with Tor installed, NodeSignal makes its own onion
   address through Tor's control port (1.4)
 - A feed of signed posts passed between contacts, topic rooms, contact links
-  with QR codes that pin the key, opt-in introductions, and mailboxes that
-  hold sealed mail for operators who cannot be reached (1.4)
+  with QR codes that pin the key, and opt-in introductions (1.4)
 - Passphrase-sealed identity backup; signed in-app updates (1.4)
 - Tor, Tailscale, IPv4 and IPv6 (inbound IPv6 needs `--bind ::`); opt-in router port mapping (UPnP / NAT-PMP)
 - **Zero runtime dependencies**: Node.js standard library only
@@ -39,15 +41,29 @@ peers that send unknown data. NodeSignal is honest about the split:
 
 ## How it works
 
+NodeSignal is a second layer. Bitcoin makes the connections between nodes
+and tells you who is there; NodeSignal carries the messages above it, on
+connections of its own.
+
 ```
-Your Bitcoin node
-   └─ RPC (read-only, 3 methods)
-        └─ NodeSignal daemon ──── encrypted TCP :8788 ────┐
-             └─ web interface :8789                       │
-                                                          ▼
-                                          Remote NodeSignal daemon
-                                               └─ their Bitcoin node
+ you                                                       another operator
+ web interface :8789                                    web interface :8789
+        │                                                       │
+ NodeSignal daemon ════════ encrypted, TCP :8788 ════════ NodeSignal daemon
+        │        ╲                                      ╱       │
+        │         ╲═══ sealed, when one is offline ═══ relay    │
+        │ RPC (read-only, 3 methods)          (a contact's daemon)
+        │                                                       │
+ Bitcoin node ───────────── Bitcoin P2P :8333 ───────────── Bitcoin node
 ```
+
+1. Your node lists its peers (`getpeerinfo`). That is the map.
+2. A peer whose user agent says `nodesignal` (or `nodesignal@<onion>`) gets a
+   call on port 8788, or at its onion through Tor. If a daemon answers, the map
+   shows it with the key it proved.
+3. Your message goes to that key, encrypted end to end. If its operator is
+   offline, it waits on your daemon, or sealed at the relay they use.
+4. You see "delivered" once their daemon has it.
 
 ## Install
 
@@ -88,8 +104,10 @@ Optional, both off by default (Linux: `sudo nodesignal ...` on the node;
 Windows: `%LOCALAPPDATA%\NodeSignal\nodesignal.exe ...` in Command Prompt):
 
 - **Advertise:** `nodesignal advertise on` adds `uacomment=nodesignal` to
-  bitcoin.conf so peers can see you run NodeSignal. Public to every peer;
-  takes effect when you restart your node.
+  bitcoin.conf (`nodesignal@<onion>` with an onion address) so peers can see
+  you run NodeSignal. Public to every peer; takes effect when you restart
+  your node. If you turned it on with 1.4.0, run it again before that
+  restart: see `CHANGELOG.md`.
 - **Port mapping:** `nodesignal port-mapping on` asks your router (UPnP /
   NAT-PMP) to forward the peer port. Exposes your node's IP on clearnet; Tor
   or Tailscale need no port mapping.
@@ -187,7 +205,10 @@ Worth knowing before you run it:
 - Running it **links a social identity to a node IP**. That is inherent
   to the design, and the reason to prefer Tor.
 - Content is encrypted; **metadata is not**: who talks to whom, and
-  when, is visible to anyone positioned to watch.
+  when, is visible to anyone positioned to watch. A relay sees who gets
+  mail, when, and a rounded size.
+- Your node knows only its **own peers**. Operators further away are found
+  through contact links, introductions and rooms.
 - Every claim a peer makes about its node is **self-declared**.
 
 `SECURITY-CRITIQUE.md` covers these properly, with what has been fixed

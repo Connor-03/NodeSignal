@@ -44,17 +44,17 @@ on the publish job narrows that.
 
 ## 1. Check the version agrees everywhere
 
-The workflow refuses to publish unless these match (for 1.4.0):
+The workflow refuses to publish unless these match (for 1.5.0):
 
-- `package.json` `"version": "1.4.0"`
-- `nodesignald.js` `const UA = '/NodeSignal:1.4/'` (major.minor of the release)
-- `CHANGELOG.md` has a `## 1.4.0` section. Its body becomes the "What
+- `package.json` `"version": "1.5.0"`
+- `nodesignald.js` `const UA = '/NodeSignal:1.5/'` (major.minor of the release)
+- `CHANGELOG.md` has a `## 1.5.0` section. Its body becomes the "What
   changed" part of the release notes.
 
 ## 2. Dry run (publishes nothing)
 
 GitHub, in the browser: Actions > Release > Run workflow. Pick the branch,
-enter the version (for example `1.3.0`) and leave **Dry run** ticked.
+enter the version (for example `1.5.0`) and leave **Dry run** ticked.
 
 The run builds all three installers, runs every test suite and the Windows
 selftest, installs the amd64 .deb, and writes the release notes and

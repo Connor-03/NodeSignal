@@ -106,11 +106,14 @@ Do I need to forward ports?
     public).
 
 How do I find other operators who run NodeSignal?
-    Peers whose node advertises it are marked "advertises NodeSignal" on
-    the map. To be found yourself, run "nodesignal advertise on" and
-    restart bitcoind; it adds uacomment=nodesignal to bitcoin.conf, which
-    every peer of your node can see. It is self-declared, like any user
-    agent.
+    Your node finds them. Peers that say "nodesignal" in their user agent
+    are marked on the map, and if your own node says it too, your daemon
+    calls them and shows which ones really answer (the Status page has a
+    switch for that). To be found, run "nodesignal advertise on" and
+    restart bitcoind; it adds uacomment=nodesignal to bitcoin.conf, with
+    your NodeSignal onion if you have one, which every peer of your node
+    can see. It only reaches the peers your node has: for everyone else,
+    send them your contact link (Share).
 
 
 USING IT
@@ -125,8 +128,16 @@ Can I message someone who is not running NodeSignal?
 What if the other operator is offline?
     The message waits on your daemon and is retried (30 seconds at
     first, then up to hourly) for 7 days, and goes out the moment they
-    reconnect. It shows "not delivered yet, retrying" with the reason.
-    You can cancel it or retry now.
+    reconnect. It shows "not delivered yet" with the reason. You can
+    cancel it or try now. If they use a relay (a contact's daemon that
+    holds mail for them), the message goes there sealed and shows "sealed
+    at <relay> until they collect it".
+
+How do I receive messages while my daemon is off?
+    Use a relay: Status > Your relay lists the contacts who offer one.
+    It cannot read the messages, and it is not told who wrote them. It
+    does see that mail is for you, when it comes and roughly how big it
+    is, and it keeps it for 7 days.
 
 Why is a peer's line dashed instead of solid?
     Solid lines mean a confirmed two-way NodeSignal exchange. A peer you

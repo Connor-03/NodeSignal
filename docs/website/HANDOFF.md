@@ -1,33 +1,40 @@
 # NodeSignal: website handoff
 
 For the site instance that builds nodesignal.connoraherne.com. Everything
-below was checked against the code in this repository (v1.4.0, the version
-in `package.json`, released 2026-10-31). The file references after each
+below was checked against the code in this repository (v1.5.0, the version
+in `package.json`). The file references after each
 feature are for verification; they do not need to appear on the site.
 
-## What changed since the 1.3 handoff
+## What changed since the 1.4 handoff
 
-Update the site for these; everything not listed here is as before.
+Publish these once 1.5.0 is the latest release on GitHub (check
+https://github.com/Connor-03/NodeSignal/releases/latest first). Everything not
+listed here is as before.
 
-- **1.4.0 is the current release.** The download links below are unchanged
-  and already serve it.
-- **New features** (details under Features): NodeSignal makes its own Tor
-  onion address so operators reach each other with no port forwarding;
-  mailboxes for operators who cannot be reached; a feed of signed posts;
-  topic rooms; contact links with QR codes; introductions; the same-onion
-  proof; identity backup; in-app update checks.
-- **Check it with your own AI agent:** a new install route and guide
-  (`docs/AGENT-SETUP.md`), with a plain warning that the agent can read
-  NodeSignal's secrets.
-- **A security review before release**, by AI agents run by the project:
-  33 problems found and fixed. Present it as what it is (see Honest limits);
-  it is not an outside audit.
-- **Honest limits changed:** several new ones for 1.4, and two corrections:
-  without Tailscale the peer port listens on every interface, and the 1.2
-  handshake is still answered in 1.4.0 (it goes in 1.5).
-- **Screenshots:** three new ones (feed, room, contact link with QR code),
-  the status panel shows the 1.4 cards, and all were re-rendered. Replace the
-  whole set.
+- **The story is clearer: NodeSignal is a second layer above Bitcoin.**
+  Bitcoin finds the operators, NodeSignal carries the messages. The section
+  "How it works" is rewritten around that; use the new one.
+- **New features** (details under Features): the daemon calls the peers that
+  say they run NodeSignal and shows which ones answer; messages for someone
+  offline wait sealed at a relay that is not told who wrote them; contact
+  links that work without an address; a node behind a proxy keeps NodeSignal
+  behind it.
+- **"Mailbox" is now called "relay"** in the console. Use "relay" on the site.
+- **The console has a new design.** All screenshots are new: replace the whole
+  set.
+- **A notice for anyone on 1.4.0**, worth a short box near the download links
+  (copy below).
+- **A second security review**, again by AI agents run by the project: 39
+  problems found and fixed. Not an outside audit.
+- **Honest limits changed:** the 1.2 handshake is gone, the relay sees less
+  than the mailbox did, and calling peers is a new trade-off.
+
+**Upgrade notice (use as it is):**
+
+> Running 1.4.0? If you used `nodesignal advertise on`, install 1.5.0 and run
+> it again before you restart your Bitcoin node: 1.4.0 wrote a line that keeps
+> bitcoind from starting. And if your torrc has a line for port 8789, delete
+> it. The changelog explains both.
 
 ---
 
@@ -93,26 +100,32 @@ with no server in the middle.
 
 ## How it works
 
-1. **Discovery.** NodeSignal asks your node for its peer list with
-   `getpeerinfo` over RPC, read-only. The map is your node's real peer list.
-2. **Identity.** For a contact, NodeSignal opens a short, read-only
-   `version`/`verack` handshake on the peer's port 8333 and reads what that
-   node reports: user agent, implementation, version, block height, service
-   bits and the capability messages it sends. It never sends chat over
-   Bitcoin P2P.
-3. **Transport.** Messages go daemon to daemon on TCP port 8788 inside a
-   standard Noise_XX_25519_ChaChaPoly_SHA256 session: X25519 key agreement,
-   HKDF-SHA256, and ChaCha20-Poly1305 encryption. Both sides authenticate
-   with a long-term key, and each session uses fresh ephemeral keys.
-4. **Key pinning (TOFU).** The first time two daemons connect, each pins the
+NodeSignal is a second layer. Bitcoin makes the connections between nodes and
+tells you who is there. NodeSignal carries the messages above it, on
+connections of its own.
+
+1. **Your node knows who is there.** NodeSignal asks it for its peer list
+   with `getpeerinfo` over RPC, read-only. The map is your node's real peer
+   list. For a contact it also makes a short, read-only `version`/`verack`
+   handshake on port 8333 and reads what that node reports. It never sends
+   chat over Bitcoin P2P.
+2. **NodeSignal finds who answers.** An operator can let their node's user
+   agent say `nodesignal`. If yours says it too, your daemon calls those peers
+   on port 8788, or at their onion through Tor, and the map shows which ones
+   answered. No message is sent by that.
+3. **Messages go daemon to daemon**, inside a standard
+   Noise_XX_25519_ChaChaPoly_SHA256 session: X25519 key agreement,
+   HKDF-SHA256, and ChaCha20-Poly1305 encryption. Both sides authenticate with
+   a long-term key, and each session uses fresh ephemeral keys. Only one of
+   the two needs to be reachable. With Tor installed, NodeSignal gives itself
+   an onion address, so no router needs a forwarded port.
+4. **Keys are pinned (TOFU).** The first time two daemons talk, each pins the
    other's key fingerprint. If that key ever changes, the connection is
-   rejected and the operator sees both fingerprints and decides.
-5. **Reaching each other.** Either side's connection carries messages both
-   ways, so only one of the two operators needs to be reachable. With Tor
-   installed, NodeSignal gives itself an onion address through Tor's control
-   socket, so it is reachable behind any router with no port forwarding.
-   Messages that cannot be delivered yet wait and retry, or wait sealed at a
-   contact's mailbox, and the console says which.
+   refused, and the operator sees both fingerprints and decides.
+5. **Someone offline still gets it.** The message waits on your daemon and is
+   retried, or it waits sealed at the relay they use: a contact's daemon that
+   holds mail for them, cannot read it, and is not told who wrote it. The
+   console says where each message is.
 
 ## Features
 
@@ -128,22 +141,25 @@ Every line was checked in the code; the reference is where.
 - Drag to pan, scroll or pinch to zoom, click any peer to open a chat with
   its operator. (`nodesignal.html`: wheel, pinch and click handlers)
 - Adding a contact identifies their node over port 8333 automatically, with
-  a few retries if it is not reachable yet; an "identify" button re-runs it.
+  a few retries if it is not reachable yet; "Read it again" re-runs it.
   (`nodesignald.js`: `identifyP2P`, `scheduleIdentify`, `contact.add`)
 - Identification reads the user agent, version, start height and service
   bits, and lists supported BIPs from the service bits and capability
   messages (for example BIP-141, BIP-152, BIP-159, BIP-339).
   (`nodesignald.js`: `SERVICE_BIPS`, `MSG_BIPS`)
-- BIP numbers an operator put in their user agent are shown as "signaling",
-  labelled as declared. (`nodesignald.js`: `declaredFromUA`)
+- BIP numbers an operator put in their user agent are shown as declared. (`nodesignald.js`: `declaredFromUA`)
 - What a peer's daemon claims about its node never overwrites what NodeSignal
   measured itself over port 8333. (`nodesignald.js`: `applyHello`)
-- Find other operators: peers whose user agent carries `nodesignal` are
-  marked. Advertising your own node is opt-in (`nodesignal advertise on`
-  adds `uacomment=nodesignal` to bitcoin.conf, with your onion address when
-  you have one, so operators whose nodes peer with yours can message you
-  over Tor). (`nodesignald.js`: `nodesignalFromUA`; `setup-core.js`:
-  `setUaComment`, `uaCommentFor`; `cli.js`)
+- Find other operators: your daemon calls the peers whose user agent carries
+  `nodesignal`, and the map and list show which ones answer. This is on while
+  your own node advertises, with a switch on the Status page. Advertising is
+  opt-in (`nodesignal advertise on` adds `uacomment=nodesignal` to
+  bitcoin.conf, or `nodesignal@<onion>` when you have an onion address, so
+  operators whose nodes peer with yours can message you over Tor).
+  (`nodesignald.js`: `nodesignalFromUA`, `foundTick`; `setup-core.js`:
+  `setUaComment`, `uaCommentFor`; `cli.js`; `tests/overlay.test.js`)
+- The first message to such a peer goes to the key that answered.
+  (`nodesignald.js`: `pinFound`)
 - Peers that cannot be messaged say why on the map: "via Tor", "this
   machine", "via I2P", "local network". (`nodesignal.html`: `reachOf`)
 
@@ -173,13 +189,14 @@ Every line was checked in the code; the reference is where.
 - Undelivered messages retry on their own (30 s, 1, 2, 5, 10 and 30 minutes,
   then hourly) and give up after 7 days for an established contact, 1 day
   for one that has never replied. The console shows the reason and the next
-  try, with "retry now" and "cancel". (`nodesignald.js`: `RETRY_MS`,
+  try, with "Try now" and "cancel". (`nodesignald.js`: `RETRY_MS`,
   `GIVE_UP_MS`, `chat.retry`, `chat.cancel`)
 - Established contacts get a check-in about every 3 minutes, so someone
   behind NAT can collect what is waiting for them. (`nodesignald.js`:
   `checkinTick`, `--checkin-ms`)
 - Message states are honest: sending, delivered (only after the other daemon
-  acknowledges it), retrying with the reason, or not delivered. A message
+  acknowledges it), not delivered yet with the reason and the next try, sealed
+  at a relay, or not delivered. A message
   typed while the console cannot reach its own daemon is kept in the browser
   and labelled "queued" until it can be handed over. (`nodesignald.js`: `ack`
   handling, `deferMsg`, `failMsg`; `nodesignal.html`: outbox)
@@ -202,12 +219,19 @@ Every line was checked in the code; the reference is where.
 - A contact is tried at its address first and its onion second. `.onion`
   addresses go through Tor's SOCKS5 proxy, never DNS. (`nodesignald.js`:
   `attemptDial`, `socks5Connect`)
-- Mailboxes, opt-in on both sides: a reachable contact can hold sealed mail
-  for an operator who cannot be reached right now. The mailbox cannot read
-  it (X25519 and ChaCha20-Poly1305, sender authenticated to the recipient),
-  items expire after 7 days, and the sender sees "held at" and then
-  "delivered" once collected. (`mailbox.js`; `nodesignald.js`:
-  `depositMessage`)
+- Relays, opt-in on both sides: a reachable contact can hold sealed messages
+  for an operator who cannot be reached right now. The relay cannot read them
+  (X25519 and ChaCha20-Poly1305, the sender proven to the recipient only), and
+  since 1.5 it is not told who wrote them: they are left under a key used once
+  and padded to a round size. They expire after 7 days. The sender sees where
+  the message waits, then "delivered" once it was collected. (`mailbox.js`;
+  `nodesignald.js`: `depositAt`, `relayTo`; `tests/overlay.test.js`)
+- An operator with no reachable address can still share a contact link: it
+  leads to their relay, where a first message waits for them.
+  (`nodesignald.js`: `shareLink`, `parseContactLink`)
+- A Bitcoin node behind a proxy or Tor keeps NodeSignal's calls to public
+  addresses behind the same proxy. (`nodesignald.js`: `noteNodeProxy`,
+  `useProxy`)
 - Several operators reaching you over Tor at once are told apart by their
   keys. (`nodesignald.js`: `strangerHost`)
 
@@ -228,7 +252,7 @@ Every line was checked in the code; the reference is where.
 - Feed: short posts (up to 1000 characters) signed with your key, passed to
   your contacts and at most one hop further by contacts who follow you. No
   server keeps them and nobody on the way can change them. A post from
-  someone you have not talked to shows "name not verified" with its key.
+  someone you have not talked to shows "name not checked" with its key.
   (`social.js`; `nodesignald.js`: `createPost`, `uiPost`)
 - Rooms: topic rooms kept by their members' daemons. Start one, invite with
   a `nodesignal-room:` link, read the history when you join; every message
@@ -254,9 +278,9 @@ Every line was checked in the code; the reference is where.
 - Update checks: once a day NodeSignal asks GitHub Releases whether a newer
   version exists (through Tor while its onion is up) and shows it in the
   console with its notes. It installs only a release signed with a release
-  key the installed copy ships with, and never anything older. 1.4.0 ships
-  no release key yet, so it announces new versions without installing
-  them. (`updater.js`; `nodesignald.js`: `checkForUpdate`, `installUpdate`;
+  key the installed copy ships with, and never anything older. A copy that
+  ships without such a key (1.4.0 did) announces new versions without
+  installing them. (`updater.js`; `nodesignald.js`: `checkForUpdate`, `installUpdate`;
   `cli.js`: `update-apply`)
 
 **Check it yourself, or with your own AI agent (1.4)**
@@ -315,7 +339,12 @@ Every line was checked in the code; the reference is where.
 - The console asks no other server for anything: its fonts are inside the
   page, and its Content-Security-Policy lets it fetch only from its own
   daemon. (`nodesignald.js`: `CSP`; `LICENSE-fonts.txt`)
-- Works on a phone-sized screen. (`tests/console.test.js`: mobile check)
+- Works on a phone-sized screen, with the keyboard alone, and with a screen
+  reader's labels. (`nodesignal.html`; `tests/console.e2e.js`)
+- Someone who writes to you without being a contact is shown as such, is never
+  called before you answer, and can be removed with one click. All of them
+  together can store at most 2 MB. (`nodesignald.js`: `newStranger`,
+  `trimStrangers`)
 
 ## Honest limits
 
@@ -324,23 +353,27 @@ From `SECURITY-CRITIQUE.md` and the project guide. These belong on the site.
 - **No outside review yet.** The test vectors prove `noise.js` computes the
   Noise specification correctly. They say nothing about the daemon around
   it. Nobody outside the project has audited it.
-- **The 1.4 review was done by AI agents the project ran.** Before 1.4.0,
-  four of them attacked one area each, and a fifth checked the result the
-  way an operator's own agent would. They found 33 problems, among them a
-  way for a stranger to receive messages meant for someone else and ways
-  to get root on Linux; all were fixed with tests, and
-  `SECURITY-CRITIQUE.md` section 10 lists each one and what is still open.
-  Say it this way: useful, not an audit.
+- **The reviews so far were done by AI agents the project ran.** Two rounds:
+  33 problems found before 1.4.0, 39 more before 1.5.0, several of them
+  serious, all fixed with tests. `SECURITY-CRITIQUE.md` sections 10 and 11
+  list each one and what is still open. Say it this way: useful, not an audit.
+- **It only finds the peers your own node has**, and only those whose
+  operators chose to say so. Everyone else is reached by a contact link.
+- **Calling peers tells them something:** a peer your daemon calls learns your
+  NodeSignal name and key, and the address the call came from. On only while
+  your own node advertises, and you can turn it off.
 - **Posts and room messages are public** to everyone they reach, and a
   signing key says nothing about who holds it. Anyone with a room link can
   join that room and read it from then on.
-- **A mailbox sees who writes to whom**, when and how much, though not what.
+- **A relay sees who gets mail**, when, and a rounded size, though not what it
+  says or who wrote it. It does see the sender's IP address unless they use
+  Tor.
 - **A message to someone whose key is not pinned yet goes to the first
   NodeSignal that proves a key at that address** (trust on first use).
   Behind a shared IP that can be someone else. A contact link or QR code
   pins the key first.
 - **Reading a peer's node announces NodeSignal:** the port 8333 handshake
-  sends `/NodeSignal:1.4/` as its user agent, so nodes it reads learn that
+  sends `/NodeSignal:1.5/` as its user agent, so nodes it reads learn that
   this IP runs NodeSignal even with advertising off.
 - **History is stored in the clear unless you set a passphrase.** With one,
   message text is sealed, but who you talk to and when, and the identity key
@@ -364,10 +397,10 @@ From `SECURITY-CRITIQUE.md` and the project guide. These belong on the site.
   to make its onion). `sudo nodesignal onion off` turns that off.
 - **The installers are not code-signed.** Windows SmartScreen will warn.
   Check the SHA-256 against `SHA256SUMS.txt`.
-- **Older peers:** 1.4.0 still answers the 1.2 handshake, which is not
-  standard Noise. 1.3's notes said it would go in 1.4; it goes in 1.5.
-- **In-app installs are not active yet.** 1.4.0 ships no release signing
-  key, so it tells you about new versions and you install them by hand.
+- **Older peers:** an operator still on 1.2 has to upgrade: 1.5 no longer
+  speaks that handshake.
+- **In-app installs** work only from a copy that ships a release signing key.
+  1.4.0 has none, so 1.5.0 is installed by hand.
 
 ## Install
 
@@ -455,12 +488,10 @@ NodeSignal's secrets.
 
 State these honestly, or keep them off the site.
 
-- **1.4.0 is published** on GitHub Releases (2026-10-31); the
-  `releases/latest/download/...` links above serve it, checked against
-  `SHA256SUMS.txt`.
-- **In-app updates have not run for real.** 1.4.0 ships no release key, so
-  no installed copy can install an update from the console yet; the path is
-  tested against signed fake releases (`tests/update-apply.test.js`).
+- **1.5.0:** check that it is the latest release before you publish this
+  text. The `releases/latest/download/...` links always serve the latest one.
+- **In-app updates have not run for real.** The path is tested against signed
+  fake releases (`tests/update-apply.test.js`).
 - **Not run on real Windows.** CI builds the .exe and runs its selftest on a
   Windows runner against a mock node; no one has installed it on a real
   Windows PC with a real node.
@@ -475,18 +506,19 @@ State these honestly, or keep them off the site.
   mocks (`tests/portmap.test.js`).
 - **Tor is tested against mocks** (a SOCKS5 proxy in `tests/tor.test.js`, a
   control port in `tests/torcontrol.test.js`), not the real Tor network.
-- **Posts, rooms, mailboxes and introductions** are tested between three
-  real daemons on one machine (`tests/network.test.js`,
-  `tests/peerabuse.test.js`), not between operators on the internet.
+- **Finding peers, relays, posts, rooms and introductions** are tested between
+  real daemons on one machine (`tests/overlay.test.js`,
+  `tests/network.test.js`, `tests/peerabuse.test.js`), not between operators
+  on the internet.
 - **No outside security review** of the daemon or `noise.js`. Do not call it
-  reviewed or audited anywhere. The 1.4 review by AI agents may be
+  reviewed or audited anywhere. The reviews by AI agents may be
   mentioned as exactly that.
 - **Not code-signed.** Windows SmartScreen warns on first run.
 - **macOS is not a target.** There is no macOS installer; do not list it.
 
 ## Screenshots
 
-Files in `docs/website/screenshots/` (WebP, 11 files, about 299 KB in all).
+Files in `docs/website/screenshots/` (WebP, 11 files, about 295 KB in all).
 They are rendered from the real console (`nodesignal.html`) against a fake
 daemon (`tools/screenshots/fixture-ws.js`), so every address is a
 documentation range (198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32), every
@@ -497,17 +529,17 @@ sample data. Do not present any of it as real activity. Regenerate with
 
 | File | Size (px) | Caption | Alt text |
 |---|---|---|---|
-| `desktop-constellation.webp` | 1600 x 1000 | Your node's real peer list, placed by latency and coloured by implementation. | NodeSignal peer map: the operator's node in the centre, peers on latency rings coloured by implementation (Bitcoin Core orange, Knots green, btcd cyan, libbitcoin violet, Bcoin pink), with a legend of counts. |
-| `desktop-constellation-tooltip.webp` | 1280 x 800 | What a peer's node reported over a read-only handshake on port 8333. | Peer map with a details card for a contact: implementation Bitcoin Knots, version, latency, height, network, identity fingerprint, user agent, and supported BIPs. |
-| `desktop-chat.webp` | 1280 x 800 | A conversation with another node operator, encrypted daemon to daemon. | Chat window with a contact marked online, a Noise key badge with a short fingerprint, and five delivered messages about running Bitcoin Knots. |
-| `desktop-key-change-review.webp` | 1280 x 800 | A changed identity key is rejected until you compare both fingerprints. | Security warning: a contact presented a different identity key. The pinned and presented fingerprints are shown, with buttons to accept the new key or keep the old one. |
-| `desktop-chat-retrying.webp` | 1280 x 800 | Undelivered messages say why, and retry on their own. | A sent message marked not delivered yet, with the reason (nothing listening on the peer port) and the time of the next retry, plus retry now and cancel. |
-| `desktop-history-locked.webp` | 1280 x 800 | With a passphrase set, history stays sealed on disk and new messages still arrive. | Chat view with history locked: each message reads locked, unlock your history to read this message, and an Unlock button. |
-| `desktop-status.webp` | 1280 x 800 | The status panel: handshake, identity fingerprint, its own onion address and the mailbox. | Status panel showing the daemon version, the Noise_XX_25519_ChaChaPoly_SHA256 handshake, this daemon's fingerprint, its onion address with no port forwarding, and a mailbox holding sealed mail for a contact. |
-| `desktop-feed.webp` | 1280 x 800 | Posts signed by their authors and passed on by contacts, with no server. | Feed with three signed posts: one from a contact, one marked name not verified that came via that contact, and one of your own, beside introductions to people your contacts know. |
+| `desktop-constellation.webp` | 1600 x 1000 | Your node's real peers, placed by latency. The green rings run NodeSignal and answered. | NodeSignal's Network page: the operator's node in the centre of a map, peers on latency rings coloured by implementation, and beside it a card with two layers, NodeSignal in green above Bitcoin in orange, over a searchable peer list. |
+| `desktop-constellation-tooltip.webp` | 1280 x 800 | What a contact's node reported over a read-only handshake on port 8333. | Peer map with a card for the contact kiwi-relay: Bitcoin Knots version, ping, height, user agent, online on NodeSignal, one unread message. |
+| `desktop-chat.webp` | 1280 x 800 | A conversation with another node operator, encrypted daemon to daemon. | Messages page: a conversation with an online contact, five delivered messages about running Bitcoin Knots, and a panel with the connection, the pinned key and the contact's Bitcoin node. |
+| `desktop-key-change-review.webp` | 1280 x 800 | A changed key is refused until you compare both fingerprints. | Warning that a different key answered for a contact, with the pinned and the shown fingerprint and buttons to accept the new key or keep the old key. |
+| `desktop-chat-retrying.webp` | 1280 x 800 | Undelivered messages say why, and retry on their own. | A sent message marked not delivered yet, with the reason (nothing listening on the peer port), the time of the next try, and links to try now or cancel. |
+| `desktop-history-locked.webp` | 1280 x 800 | With a passphrase set, history stays sealed on disk and new messages still arrive. | Conversation with the history locked: each message reads locked, with an Unlock button above. |
+| `desktop-status.webp` | 1280 x 800 | Bitcoin finds the operators, NodeSignal carries the messages, and your keys stay on your machine. | Status page in three columns: Bitcoin (the node, being found, calling peers), NodeSignal (address, relay, introductions) and This machine (key, message history, updates). |
+| `desktop-feed.webp` | 1280 x 800 | Posts signed by their authors and passed on by contacts, with no server. | Feed with three signed posts: one from a contact, one marked name not checked that a contact passed on, and one of your own, beside people your contacts know. |
 | `desktop-room.webp` | 1280 x 800 | A topic room kept by its members' daemons; every message is signed. | Room called relay policy with three members and three messages comparing mempool policy settings. |
 | `desktop-share.webp` | 1280 x 800 | A contact link and its QR code carry your address and pin your key. | Dialog titled Your contact link with a QR code and a nodesignal link holding an onion address, a port, a key fingerprint and a nickname. |
-| `phone-chat.webp` | 540 x 1169 | The same console on a phone-sized screen. | NodeSignal chat on a narrow phone screen with an online contact and delivered messages. |
+| `phone-chat.webp` | 540 x 1169 | The same console on a phone-sized screen. | NodeSignal conversation on a narrow phone screen with an online contact and delivered messages. |
 
 ## Rules this handoff follows (for the site to keep)
 

@@ -20,15 +20,20 @@
 > each fix has a test in `tests/hardening.test.js` that fails on the code before
 > it.
 
+> **Update (v1.5, Dec 2026):** a second review of the whole code, again by AI
+> agents run by the project, found 39 problems, several of them serious. All
+> are fixed and listed in section 11 with what is still open. If you ran
+> 1.4.0, two of them need something from you: see `CHANGELOG.md`, 1.5.0.
+
 ## Status summary
 
 | Risk | State |
 |---|---|
 | Weak PIN / no key exchange | **[FIXED]**: replaced with a Noise-XX X25519 handshake |
-| Custom "Noise-like" handshake, unverifiable | **[FIXED in v1.3]**: standard Noise_XX_25519_ChaChaPoly_SHA256, passes the cacophony and snow test vectors. The old handshake is still answered for one release so v1.2 peers keep working |
+| Custom "Noise-like" handshake, unverifiable | **[FIXED in v1.3]**: standard Noise_XX_25519_ChaChaPoly_SHA256, passes the cacophony and snow test vectors. The old handshake was still answered up to 1.4 and is gone since 1.5 |
 | Legacy PIN code path still shipped | **[FIXED in v1.3]**: PBKDF2/AES-GCM line protocol, `contact.pin` and stored PINs removed |
 | Reinstalled peer = remove and re-add | **[FIXED in v1.3]**: the new key is held for review; accepting must echo the exact presented fingerprint |
-| Web console reachable from the network; DNS rebinding; cross-site actions | **[FIXED in v1.3]**: the console listens on 127.0.0.1 only, checks Host (localhost/127.0.0.1 on its port) and Origin, and every state-changing action needs a random per-launch token served only inside the page (`tests/websecurity.test.js`) |
+| Web console reachable from the network; DNS rebinding; cross-site actions | **[FIXED in v1.3]**: the console listens on 127.0.0.1 only, checks Host (localhost/127.0.0.1 on its port) and Origin, and every state-changing action needs a random per-launch token served only inside the page (`tests/websecurity.test.js`). It must never be put on an onion or behind a proxy: a remote client can claim to be localhost (section 11, 32) |
 | Daemon holds full RPC power (cookie or rpcuser/rpcpassword); ran as the node's user or root | **[FIXED in v1.3]**: its own `rpcauth` user, limited by `rpcwhitelist` to the three methods it calls (`tests/setup-core.test.js` checks the list against every `rpcCall`); the cookie is never read; on Linux it runs as a dedicated `nodesignal` system user with no access to /home; the installers refuse root and Windows administrator. Needs one bitcoind restart after install |
 | Web server handed out any file in the program folder, including a from-source install's `nodesignal-config.json` (RPC password, web token) and `state.json` if `--data` pointed there | **[FIXED in v1.3]**: the console page, `/health` and the login routes are all it serves; there is no static file fallback (`tests/static.test.js`). Readable only from this machine, but it bypassed the config file's 0600 permissions for any local user |
 | Console WebSocket accepted unmasked frames and unbounded fragmented messages | **[FIXED in v1.3]**: unmasked client frames close the socket (RFC 6455 5.1); the 8 MiB cap covers a whole message, not one frame (`tests/websocket.test.js`) |
@@ -53,7 +58,10 @@
 | Reaching operators behind NAT needed port forwarding | **[FIXED in v1.4]**: NodeSignal's own onion service through Tor's control port; costs control of the local Tor (section 9) |
 | Tor control access (debian-tor group) | **[NEW in v1.4]**: needed to create the onion; it lets the daemon's user reconfigure the local Tor. `onion off` takes the account out of the group again; on Linux only Tor's control socket is used unless a TCP port is named (section 9) |
 | Public posts and rooms | **[NEW in v1.4]**: signed and bounded, but public to everyone they reach and as Sybil-prone as any key-based identity (section 9) |
-| Mailbox metadata | **[NEW in v1.4, opt-in]**: a mailbox cannot read mail but sees who writes to whom, when and how much (section 9) |
+| Mailbox (relay) metadata | **[REDUCED in v1.5]**: a relay cannot read mail and, since 1.5, is not told who wrote it. It sees who gets mail, when, a rounded size, and the sender's IP address unless Tor is used (section 11) |
+| Calls to peers that advertise NodeSignal | **[NEW in v1.5]**: tells the called peer our NodeSignal name and key. On by default only while our own node advertises; a switch on the Status page (section 11) |
+| Session cookie readable by other local web servers | **[FIXED in v1.5]**: a random path per sign-in, and the cookie alone opens nothing (section 11) |
+| Second review of the whole code (AI agents run by the project) | **[FIXED in v1.5]**: 39 findings, section 11. Not an outside review |
 | Update supply chain | **[NEW in v1.4]**: in-app installs need a release manifest signed with a key shipped in the app; root re-checks everything, working as the daemon's account in its folder; no downgrades. Only a published release is signed. A key kept as a GitHub Actions secret means a compromised GitHub account can sign (section 9) |
 | Pre-release review of 1.4 (four reviewers and a final check, AI agents run by the project) | **[FIXED in v1.4]**: a stored XSS in the console, root escalations through links in folders other accounts own, peers choosing their contact key or pinning keys for others, prototype pollution, a Tor control impostor, floods and memory growth. Each is in section 10 with its test and what is still open. Not an outside review |
 
@@ -419,7 +427,7 @@ exposes and what keeps it in check. Tests named in brackets.
 | 3 | Posts | Anyone you or your contacts talk to can send signed posts | Ed25519 signature over a canonical body, unknown fields refused, small-order keys refused, 1000 characters, 30 posts per author per day, 200 per author, 2000 in total (own and followed authors' posts kept first), 30-day window, at most two hops, 200 posts looked at per link with duplicates answered before any signature check; only a contact you added or wrote to may pass on others' posts. Public by design [social, network, peerabuse] |
 | 4 | Rooms | Anyone with a room link can join and read from then on | Room ids bind creator, name and nonce; membership entries and messages are signed; non-members' messages refused; 20 rooms, 100 members, 1000 messages each [social, network] |
 | 5 | Names | A post or room message names a nick and fingerprint it chose | Shown as "your contact" only when the signing key matches the one that contact announced over its own authenticated link, with a signature by that key binding it to the link's Noise key (`skp`), so nobody can claim another member's signing key; otherwise "name not verified" with the key id [peerabuse] |
-| 6 | Mailboxes | The mailbox sees recipient and sender fingerprints, sizes and times | Opt-in on both sides; sealed with X25519 + ChaCha20-Poly1305, the sender authenticated to the recipient by static-static DH; 16 KiB per item, 200 per recipient, 256 recipients, 32 MiB, 7 days; register, fetch and ack answer only the fingerprint proven in the handshake, and only a contact you added or wrote to may register; deposit ids are random; answers are cut into frames under the Noise limit, one fetch at a time per link; mail is never left for a key that does not match the pinned one. No forward secrecy for held mail [mailbox, network, peerabuse] |
+| 6 | Mailboxes | The mailbox sees recipient fingerprints, rounded sizes and times (up to 1.4 also the sender's; see section 11) | Opt-in on both sides; sealed with X25519 + ChaCha20-Poly1305, the sender authenticated to the recipient by static-static DH; 16 KiB per item, 200 per recipient, 256 recipients, 32 MiB, 7 days; register, fetch and ack answer only the fingerprint proven in the handshake, and only a contact you added or wrote to may register; deposit ids are random; answers are cut into frames under the Noise limit, one fetch at a time per link; mail is never left for a key that does not match the pinned one. No forward secrecy for held mail [mailbox, network, peerabuse] |
 | 7 | Introductions | Your opted-in contacts' addresses and keys reach your other opted-in contacts | Both sides must opt in; answered only to, and accepted only from, a contact you added or wrote to, and only as the answer to our own request on that link; another introducer's entry is never rewritten; 100 per answer, 300 kept [network, peerabuse] |
 | 8 | Contact and room links | Whoever has the link learns the address in it | The key in a contact link is pinned before the first connection, so a wrong key is held for review instead of trusted [network] |
 | 9 | Identity backup | The file plus the passphrase is your identity | scrypt (N=2^17) + ChaCha20-Poly1305; import refuses KDF parameters that would exhaust memory; no message history in it [backup] |
@@ -492,13 +500,14 @@ corrected, and the behaviours listed next.
 
 **Still open after the review, in honest terms**
 
-- The console still allows inline script (it is one file with onclick
-  handlers). Escaping plus the hostile-render test are what keep peer text
-  from running; the policy only limits what injected code could reach.
+- (Closed in 1.5.) The console allowed inline script. It now runs one script
+  let in by a nonce, and has no inline handlers. Escaping plus the
+  hostile-render test are still what keep peer text from being markup.
 - `/health` answers without the login token. It shows the nick,
   fingerprint and onion (what every contact sees), never a credential.
 - A room member's claimed address is dialled outside Tor unless it is an
-  onion or `--tor-all` is on, so someone in a shared room can make your
+  onion, `--tor-all` is on, or (since 1.5) your node is behind a proxy or
+  NodeSignal has its own onion, so someone in a shared room can make your
   daemon connect to a host of their choosing (up to 256 records).
 - A trusted introducer can pair any address with any key, and adding it
   pins that key.
@@ -520,16 +529,109 @@ corrected, and the behaviours listed next.
   its port 8788 or by connecting in from that IP. Behind a shared IP
   (carrier-grade or campus NAT) that can be someone else. Contact links pin
   the key first.
-- The :8333 identify handshake sends `/NodeSignal:1.4/` from the node's IP,
+- The :8333 identify handshake sends `/NodeSignal:1.5/` from the node's IP,
   so nodes it identifies learn this IP runs NodeSignal even with
   `advertise` off. Whether to send a neutral user agent is the
   maintainer's call.
-- 1.4.0 still answers the 1.2 custom handshake (not Noise) and tries it as
-  a fallback when dialling; 1.3's notes said it would go in this release.
-  It goes in 1.5.
+- (Closed in 1.5.) 1.4.0 still answers the 1.2 custom handshake (not Noise).
 - Setup sees whitelists on bitcoind's command line only while bitcoind
   runs; a block written by an older version into a layout now refused is
   left as it is; a link one non-root account plants to another non-root
   account's bitcoin.conf is followed (the edit runs as that file's owner,
   not root).
 - The hostile-render test needs Playwright and is not run by CI.
+
+## 11. v1.5 review: what was found and fixed
+
+Three reviewers each read one area of 1.4.0 again: the daemon as a peer, a
+relay or another local account sees it; the cryptography, stores and parsers;
+and the installers, setup and release workflow. They were AI agents run by the
+project, asked to prove what they claimed. This is still not the outside
+review. Severity is the reviewers'. Each daemon finding has a test in
+`tests/regress15.test.js` unless another suite is named, and each of those
+tests was run against 1.4.0 and fails there.
+
+**The daemon**
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 1 | High | The console cookie was valid on every port of the machine (cookies ignore ports), so any local web server the operator opened could collect it and take over the console | Each sign-in gets a random path, `/s/<22 characters>/`, and the cookie is limited to it. Path and cookie are both needed, for the page and its WebSocket |
+| 2 | High (function) | With a login token set, Chromium could not sign in: `Referrer-Policy: no-referrer` makes it send `Origin: null`, which the Origin check refuses | `same-origin` |
+| 3 | High | Two passphrase requests at once (Enter pressed twice) sealed the history to one key and stored the other. The history was lost. Parallel guesses also escaped the back-off | One passphrase operation at a time |
+| 4 | High | A link still open under the old key received messages after the operator had accepted the new one | Accepting closes such links, and nothing is sent on a link whose key is not the pinned one |
+| 5 | High | Mail from a stranger names a return address, and the daemon called it at once: one letter told a host of the sender's choosing where the recipient is | No call and no receipt before the operator answers |
+| 6 | Medium-High | One malformed letter threw while it was read, was never acknowledged, and stayed first in line at the relay: no mail got past it | Each letter is read on its own and acknowledged either way |
+| 7 | Medium-High | 256 strangers with 50 messages of 4000 characters: 154 MB in `state.json`, rewritten as a whole at every change, on the node's disk | 2 MB of text for all strangers together, the largest sender loses first |
+| 8 | Medium-High | Each hello sent the contact with its whole history to the console, up to 1000 times per link: 32 KB from a peer made 614 MB of memory | Contact updates carry no messages; 20 hellos per link; a console that does not read is dropped |
+| 9 | Medium | The hello held the node's whole summary: its own onion addresses, exact peer count, pruning height, plus the public-host. A caller who knew only the onion learned the IP address, or the reverse | Only user agent, implementation, version, declared BIPs, height, network and pruned |
+| 10 | Medium | 256 throwaway keys filled every place for strangers, and nobody new could ever write | A quiet stranger makes room; at most 8 from one address block |
+| 11 | Medium | Handshakes were timed by silence only, so one byte now and then held a slot; 128 of them locked everybody out | 20 seconds for the whole handshake, and one source holds an eighth of the slots |
+| 12 | Medium | `save()` waited for 100 ms of quiet. A peer sending faster than that put it off without limit, and a crash lost all of it. A failed write was not retried | Throttled, retried, and shown in the console |
+| 13 | Medium | The address was matched before the key, so a contact calling from an address a stranger had used (a shared exit, CGNAT) was refused with a false key alarm | The key is matched first |
+| 14 | Medium | A contact list entry removed during an identify came back, unpinned and marked as the operator's own | Work in progress ends with the contact |
+| 15 | Low-Medium | A 1.4 node behind a proxy still had NodeSignal dial public addresses directly, which shows the IP the operator was hiding | The node's proxy is used for every public address, also when the node is down [overlay] |
+| 16 | Low-Medium | An `.onion` with a port or a trailing dot stuck to it was treated as an ordinary name and looked up in DNS | One strict host rule; an onion with a trailing dot is an onion |
+| 17 | Low | Cancelling did not stop a deposit already on its way, and "held" lasted for ever | Checked again right before sending; ends with the relay's 7 days |
+| 18 | Low | A letter could be played back to a recipient who had deleted it, months later | Mail older than 30 days is dropped |
+| 19 | Low | The locked history still showed the text of messages waiting to be sent | Hidden like the rest |
+| 20 | Low | A damaged `social.json` or `mailbox.json` was replaced by an empty one | Kept aside as `<name>.damaged-<time>` |
+
+**Cryptography, stores and parsers**
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 21 | High | The 1.2 handshake let a peer be taken for someone whose public key it knew (it was never Noise) | Removed. The Noise handshake has a test for exactly this [noise] |
+| 22 | High (port mapping on) | Patterns that run to the end of the text: a 256 KB reply from the router, or anything posing as one, froze the daemon for about nine seconds, again and again | Linear-time parsing, and only a few gateways are tried [portmap] |
+| 23 | Medium (port mapping on) | A LAN device could answer with a LOCATION on 127.0.0.1 and have the daemon send a request to a local service | Loopback only when the reply came from this machine [portmap] |
+| 24 | Medium | A signature was measured after decoding, and base64 decoding skips junk: a relay could pad anyone's post with tens of kilobytes, stored and passed on | Exactly 88 characters of canonical base64 [social] |
+| 25 | Medium | `RegExp.test` turns its argument into text, so a list holding a fingerprint passed for a fingerprint, and some objects threw | Fields must be strings, in the daemon and the stores [social, mail test] |
+| 26 | Medium | One room member could push out everybody else's messages | They push out their own first [social] |
+| 27 | Medium | Plain COOKIE authentication would send Tor's cookie to whatever answers on the port and names the file | Not spoken any more; SAFECOOKIE only [torcontrol] |
+| 28 | Medium | One stranger could fill a recipient's relay space | Strangers fill at most half, with limits per link and per source [mailbox] |
+| 29 | Low | Restore skipped contacts known only by key, and lost the pin of a contact that had called before the restore | Merged, never replacing a key: a different one is held for review [backup] |
+| 30 | Low | A tampered vault could ask scrypt for 2 GiB; a lease of years made port mapping renew in a tight loop; router text reached the log with terminal escapes | Capped, capped, cleaned [store, portmap] |
+
+**Installers, setup and release**
+
+| # | Severity | Finding | Fix |
+|---|---|---|---|
+| 31 | High (function) | `advertise on` wrote `uacomment=nodesignal:<onion>`. bitcoind refuses to start on a `:` there, so the node failed at its next restart | `nodesignal@<onion>`; the old line is found, reported by `status` and replaced [setup-core] |
+| 32 | High | `install.js` printed torrc lines that put the web console on the onion. The Host check does not help: a remote client writes that header itself | Only the peer port, and a test over every installer text [setup-core] |
+| 33 | High | A full disk left bitcoin.conf empty or cut short | The growing part is written first and taken back if it fails; the file keeps its inode [setup-core] |
+| 34 | Medium | An account running the root-installed bitcoind on files of its own could steer setup to its bitcoin.conf and RPC address | Root's node, then the system-wide one. Between ordinary accounts setup does not guess: it changes nothing and prints the lines [setup-core] |
+| 35 | Medium | Root waited for ever on a `-conf=` that is a FIFO | Regular files only, with a size limit [setup-core] |
+| 36 | Medium | A failed .deb upgrade left the service stopped | It is started again [setup-core] |
+| 37 | Medium | The Windows upgrade could leave half a program, or end itself together with the daemon | A complete copy first, then a rename; processes are ended one by one [winexe] |
+| 38 | Low | bitcoin.conf was read unlike bitcoind reads it (sections, prefixes, first of several, test chains, relative paths, snap) | It follows bitcoind's rules [setup-core] |
+| 39 | Low | A pre-release .deb sorted after its release, a version typed into the release workflow was checked line by line, and a tag could be reused for another commit | `~rc`, a check of the whole text, and a comparison of commits [updater] |
+
+**What the new parts add**
+
+| Surface | What it exposes | What bounds it |
+|---|---|---|
+| Calls to peers that advertise | The called peer learns our NodeSignal name and key, and that it runs at the address the call came from. A peer can lie in its user agent and make us call its own address, or an onion it names, on a port of its choice | On by default only while our own node advertises; never below port 1024, never loopback or I2P; three at a time, with a growing pause after a failure; no message, no contact on either side [overlay] |
+| Letters without a sender | A relay cannot tell its operator who fills it | Five per link and a budget per source; half the space at most; the letter names its sender to the recipient only [overlay, regress15] |
+| Contact links with a relay in them | Whoever has the link learns the relay's address | The key in the link must match its fingerprint, and the relay must prove the key the link names [overlay] |
+
+**Still open, in honest terms**
+
+- A stranger's first letter to someone new can be crowded out by other
+  strangers: the recipient's space for them is shared.
+- One key links whatever addresses it is used at. An operator who is
+  reachable by IP address and by onion can be recognised as one.
+- NodeSignal still trusts a claimed room address enough to dial it (through
+  Tor when it has an onion, directly otherwise).
+- The .deb upgrade enables a service the operator had disabled, and purge
+  leaves `nodesignal` listed in the debian-tor group.
+- Setup does not read `rpcport` or `uacomment` from an `includeconf` file,
+  and does not find a node that offers RPC on a non-loopback address only.
+- The systemd unit has no `SystemCallFilter`; the release workflow names its
+  Actions by tag, not by commit.
+- Nothing here was tried on real Windows, a real bitcoind, a real Tor or
+  Firefox. The tests use a mock node, a mock proxy and Chromium.
+
+### What the reviewers found sound
+
+The Noise handshake against its published vectors, the sealed boxes, the
+signature checks after the fixes above, the update signature path, the action
+token, and the escaping of peer text in the console.

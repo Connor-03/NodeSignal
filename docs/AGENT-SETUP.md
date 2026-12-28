@@ -62,7 +62,7 @@ find with evidence; do not soften a real problem and do not invent one.
 ### 1. Check the code before it runs
 
 1. Clone the repository at the release tag you will install, for example
-   `git clone --branch v1.4.0 https://github.com/Connor-03/NodeSignal.git`.
+   `git clone --branch v1.5.0 https://github.com/Connor-03/NodeSignal.git`.
 2. Run the test suite there: `node tests/run-all.js` (Node.js 18 or newer, no
    packages to install). It starts local test daemons and a mock Bitcoin node;
    it never touches a real node or the network.
@@ -78,8 +78,9 @@ find with evidence; do not soften a real problem and do not invent one.
    page, not who made it. If the release has `nodesignal-release.json` and
    `nodesignal-release.json.sig`, check the signature with
    `node tools/release-manifest.js verify nodesignal-release.json release-keys.json`
-   from your clone. 1.4.0 ships no release key yet, so for 1.4.0 that check
-   cannot pass and the checksum is all there is; say so in your report.
+   from your clone. If `release-keys.json` lists no key (1.4.0 shipped none),
+   that check cannot pass and the checksum is all there is; say so in your
+   report.
 
 ### 2. Install
 
@@ -182,9 +183,24 @@ described; do not report them as hidden behaviour.
   home router only if forwarded); `"bind": "127.0.0.1"` keeps it to Tor.
   Serves the console on 127.0.0.1:8789 only. Connects to peers' port 8333 for
   a read-only `version` handshake that identifies their node, and sends
-  `/NodeSignal:1.4/` as its user agent there, so a node it identifies learns
+  `/NodeSignal:1.5/` as its user agent there, so a node it identifies learns
   that this IP runs NodeSignal even with `advertise` off. It never sends
-  Bitcoin P2P messages beyond that. The console page asks no other server
+  Bitcoin P2P messages beyond that.
+- **Calls node peers that say they run NodeSignal.** A peer whose user agent
+  carries `nodesignal` is called on port 8788 (or the port or onion it names)
+  to see whether a daemon answers; the console marks it. No message is sent
+  and no contact is made. The peer learns our NodeSignal name and key, and the
+  address the call came from. On by default only while the operator's own node
+  advertises NodeSignal; the Status page has the switch ("autolink").
+- **Leaves sealed messages at a relay under a key used once.** When a
+  recipient is offline and uses a relay, the daemon connects there with a
+  throwaway key and gives no name. That is so the relay cannot tell who
+  writes to whom, not to hide anything from the operator: the console says
+  where each message waits.
+- **Uses the node's proxy.** When `getnetworkinfo` says the node reaches
+  other nodes through a proxy, NodeSignal's own calls to public addresses go
+  through the same one, and it remembers that for when the node is down.
+- **The console asks only its own daemon.** The page asks no other server
   for anything: its fonts are inside it, and its Content-Security-Policy
   lets it fetch only from this daemon.
 - **The console's `/health` answers without the login token.** It shows the
@@ -193,9 +209,13 @@ described; do not report them as hidden behaviour.
   fingerprint and onion are what every contact already sees. The token
   guards everything else, and every state-changing action also needs the
   per-launch action token written into the page.
-- **The console's Content-Security-Policy allows inline script**, because the
-  page is one self-contained file with inline handlers. Every string a peer
-  chose is escaped before it reaches the page; `tests/console-hostile.e2e.js`
+- **Signing in leads to an address like `/s/<22 characters>/`.** Cookies are
+  shared by every port of a machine, so the session lives in a path of its own
+  and needs both the path and the cookie. It is random per sign-in and not a
+  secret by itself.
+- **The console page is one self-contained file with one inline script**, let
+  in by a nonce that is new on every load; nothing else may run. Every string
+  a peer chose is escaped before it reaches the page; `tests/console-hostile.e2e.js`
   renders every view with hostile strings in every such field and fails if
   anything runs. It needs Playwright, so neither `run-all.js` nor CI runs it:
   run it yourself if Playwright is available. The policy limits fetches,
@@ -208,9 +228,6 @@ described; do not report them as hidden behaviour.
   key pinned and the waiting messages. Behind a shared IP (carrier-grade or
   campus NAT) that can be someone else. A contact link or QR code pins the
   key first; use one for anything sensitive.
-- **Still answers the 1.2 handshake.** The earlier custom handshake (not
-  Noise) is still answered and tried as a fallback when dialling, for 1.2
-  peers. It goes in 1.5.
 - **Other things in the code that look odd:** `--impersonate` (a demo and
   test flag; peers are told it is `simulated`), and reading
   `rpcuser`/`rpcpassword` from a bitcoin.conf when NodeSignal has no RPC
@@ -223,12 +240,12 @@ described; do not report them as hidden behaviour.
   unattended. Message text can be sealed with a passphrase; metadata cannot.
 - **Optional, off by default:** `uacomment=nodesignal` in the node's user agent
   (public), UPnP or NAT-PMP port mapping (publishes the IP), offering a
-  mailbox (it learns who writes to whom), introductions.
+  relay (it learns who gets mail, and when), introductions.
 - **The Windows installer can start your agent.** If you choose the agent
   route and `claude` or `codex` is on PATH, it offers (and only on a yes)
   to open it in a new window with the brief; it installs nothing itself.
-- **`release-keys.json` is empty in 1.4.0.** That copy announces new
-  versions but cannot install one from the console until a release ships a
+- **`release-keys.json` may be empty** (it was in 1.4.0). Such a copy announces
+  new versions but cannot install one from the console until a release ships a
   key; it never installs anything unsigned.
 - **Cryptography** is Node's standard library only (X25519, Ed25519,
   ChaCha20-Poly1305, HKDF, scrypt). There are no npm dependencies at runtime;

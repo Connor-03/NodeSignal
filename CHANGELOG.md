@@ -3,6 +3,148 @@
 Every release lists what changed for an operator, then what changed under the
 hood. Security changes are tracked in more depth in `SECURITY-CRITIQUE.md`.
 
+## 1.5.0 (2026-12-28)
+
+This release makes the main path work from end to end: your Bitcoin node
+finds other operators, your daemon checks which of them answer, and messages
+reach them even when one side is offline. The console is new, and a second
+security review found problems in 1.4.0 that you should know about before
+you upgrade.
+
+### If you run 1.4.0, read this first
+
+- **`advertise on` could keep your node from starting.** With an onion
+  address, 1.4.0 wrote `uacomment=nodesignal:<onion>` to bitcoin.conf, and
+  bitcoind refuses to start on a `uacomment` that contains a colon. A node
+  that was not restarted since still runs, and fails at its next start.
+  Install 1.5.0 and run `sudo nodesignal advertise on` again (Linux, on the
+  node) before you restart it: it replaces the line with
+  `uacomment=nodesignal@<onion>`. Or delete the line by hand. `nodesignal
+  status` warns while the broken line is there.
+- **Remove port 8789 from your torrc.** The from-source installer (`install.js`)
+  up to 1.4.0 printed torrc lines that also put the web console's port on
+  the onion. The console checks that it is opened as `localhost`, but a
+  remote client can simply claim that. If your torrc has
+  `HiddenServicePort 8789 ...`, delete that line and reload Tor.
+- **A console with a login token could not be opened from Chrome or Edge**:
+  the sign-in was refused every time. Fixed. Links to the console keep
+  working; you sign in once more after the upgrade.
+- **Operators still on 1.2 cannot reach you any more.** The old handshake,
+  which was not Noise, is gone, as announced.
+
+### Bitcoin finds them, NodeSignal reaches them
+
+- **Your daemon calls the peers that say they run NodeSignal** and shows
+  which of them answer. The map and the peer list mark them, and your first
+  message goes to the key that answered. No message is sent by the call, and
+  neither side gets a contact out of it. The peer learns your NodeSignal name
+  and key. This follows your node: it is on while your own node advertises,
+  off otherwise, and the Status page has a switch.
+- **Relays** (the mailboxes of 1.4) work on their own now. A message for
+  someone who is offline goes sealed to the relay they use, is collected when
+  they are back, and is confirmed to you, also when you were offline in
+  between.
+- **The relay no longer learns who wrote.** A letter is left under a key used
+  once, without a name, and padded to a round size. The relay still sees who
+  gets mail, when, roughly how big, and the address it came from unless that
+  was Tor.
+- **Contact links work without an address.** If you have no onion and no open
+  port but use a relay, your link leads there, and a stranger's first message
+  waits for you.
+- **A node behind a proxy or Tor keeps NodeSignal behind it too.** When
+  bitcoind reports a proxy, NodeSignal makes its own calls through the same
+  one, and remembers that for when the node is down.
+- `advertise` names your port when it is not 8788 (`nodesignal@9000`).
+- A slow Tor circuit no longer cuts off posts, rooms and relays: the daemon
+  used to hang up after 2.5 quiet seconds, before the other side had said
+  hello.
+- A contact on a forwarded port stays reachable: the port their daemon
+  listens on behind the router used to replace the one you typed.
+
+### The console
+
+- New design. Two layers, one colour each: Bitcoin is orange, NodeSignal is
+  green, and every page uses them the same way. The map keeps its layout and
+  behaviour.
+- A navigation rail (a tab bar on phones) with Network, Messages, Feed, Rooms
+  and Status, a peer list beside the map with search and filters, and a panel
+  about the operator next to each conversation.
+- The Status page explains in three columns what comes from your node, what
+  NodeSignal does, and what stays on this machine, with a switch next to each
+  thing that costs privacy.
+- Someone you never answered is shown as such, with "Add as contact" and
+  "Remove", and Status can remove all of them at once.
+- The console says so when messages cannot be saved (a full disk), and the
+  daemon keeps trying.
+- "Sign out" on Status, when a login token is set.
+- Keyboard and screen reader support: visible focus, labels, dialogs that
+  keep the focus, and no motion when the system asks for none.
+
+### Security
+
+Three reviewers (AI agents run by the project, each given one area) read the
+whole code again, and a fourth read the new parts. Not an outside review.
+Every finding is in `SECURITY-CRITIQUE.md`, section 11, with its fix. The
+ones that mattered most:
+
+- The session cookie was valid for every port on the machine, so another
+  local web server could pick it up and open the console. A session now has
+  its own address, and the cookie alone opens nothing.
+- Pressing Enter twice while setting a history passphrase could seal the
+  history to a key that was then thrown away. One passphrase request runs at
+  a time.
+- After you accepted a contact's new key, a connection still open under the
+  old key could receive the next message.
+- One letter from a stranger made your daemon call an address the letter
+  named, which showed them yours. Nothing is called before you answer.
+- One malformed letter at a relay blocked all mail behind it for good.
+- Strangers could fill the disk (about 150 MB in `state.json`, rewritten at
+  every change) and make an open console use hundreds of megabytes. All
+  strangers together now keep at most 2 MB of text.
+- The hello showed every caller your node's onion addresses and exact peer
+  count, enough to link an onion to an IP address.
+- A router (or anything on the LAN posing as one) could freeze the daemon
+  for seconds with one crafted reply, or make it send a request to a
+  service on this machine. Only with port mapping on.
+
+### Rooms, posts and mail
+
+- A room older than 30 days can be joined again, and members reach you after
+  your address changed.
+- A post or room message that took more than an hour to reach you is passed
+  on like any other.
+- "Held at their relay" ends after a week, when the relay throws the message
+  away, and says so. A cancelled message is not left at a relay any more.
+- Restoring a backup keeps contacts known only by key, and fills in contacts
+  that already exist without ever replacing a key.
+
+### Installers
+
+- Linux: an upgrade that fails halfway starts the old version again; a full
+  disk no longer leaves half a bitcoin.conf, half a `state.json` or half a
+  program behind.
+- Setup finds nodes on signet, testnet4 and regtest, reads `[section]`s,
+  relative paths and snap installs the way bitcoind does, and remembers which
+  bitcoin.conf it used.
+- When several ordinary accounts on the machine run a Bitcoin node, setup
+  changes nothing and prints the lines to add: it cannot know which one is
+  yours.
+- Windows: the upgrade puts a complete copy beside the program before it
+  swaps them.
+
+### Under the hood
+
+- Saving is throttled instead of postponed: a steady stream of events used to
+  put it off without limit. A failed write is retried, and a damaged
+  `social.json` or `mailbox.json` is kept aside instead of overwritten.
+- A connection has 20 seconds to finish the handshake, and one source address
+  can hold an eighth of the slots.
+- The console page runs one script with a fresh nonce on every load; inline
+  handlers are gone.
+- New tests: `tests/overlay.test.js` (the whole path above, with real daemons
+  and a mock node), `tests/regress15.test.js` (one test per daemon finding,
+  each fails on 1.4.0), and many more in the existing suites.
+
 ## 1.4.0 (2026-10-31)
 
 NodeSignal 1.4 turns operator-to-operator chat into a small social network
@@ -39,7 +181,9 @@ RPC methods.
 - A contact is reached at its address first and its onion second.
 - `nodesignal advertise on` now puts your onion in your node's user agent
   (`uacomment=nodesignal:<onion>`). Any operator whose node peers with yours
-  can then message you over Tor, and the map does that by itself.
+  can then message you over Tor, and the map does that by itself. (That form
+  keeps bitcoind from starting. See 1.5.0, which writes
+  `nodesignal@<onion>`.)
 - Mailboxes: a contact can offer to hold sealed mail for operators who cannot
   be reached (no Tor, no forwarded port, or switched off). Messages waiting
   there show as "held at <mailbox>", and the sender sees "delivered" once you
