@@ -47,13 +47,20 @@ if not "!MISSING!"=="" (
   exit /b 1
 )
 
+REM With a config, its name and ports count; a name given here wins for this run.
 set NICK=%~1
-if "%NICK%"=="" set NICK=%COMPUTERNAME%
+set NICKARG=
+if not "!NICK!"=="" set NICKARG=--nick "!NICK!"
+if "!NICK!"=="" set NICK=%COMPUTERNAME%
 
 echo.
 echo   ==============================================================
-echo    NodeSignal starting as: !NICK!
-echo    Interface:  http://localhost:8789
+if exist nodesignal-config.json (
+  echo    NodeSignal starting with nodesignal-config.json
+) else (
+  echo    NodeSignal starting as: !NICK!
+  echo    Interface:  http://localhost:8789
+)
 echo   ==============================================================
 echo.
 echo   RPC: NodeSignal logs in to your node as its own user, never with
@@ -62,11 +69,11 @@ echo   line and an rpcwhitelist line to bitcoin.conf and keeps the password
 echo   in nodesignal-config.json, locked to your account. Restart the node
 echo   after that so it reads the new lines.
 echo.
-echo   If Windows Firewall prompts, ALLOW it so peers can reach 8788.
+echo   If Windows Firewall prompts, ALLOW it so peers can reach the peer port.
 echo.
 
 if exist nodesignal-config.json (
-  node nodesignald.js --config nodesignal-config.json --nick "!NICK!" --web-port 8789 --peer-port 8788
+  node nodesignald.js --config nodesignal-config.json !NICKARG!
 ) else (
   echo   No nodesignal-config.json yet, so the node map stays empty until
   echo   you run install-windows.bat.

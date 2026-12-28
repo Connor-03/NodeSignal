@@ -1,5 +1,6 @@
 // winexe.test.js: the Windows executable's icon and version resource, offline.
 //   node tests/winexe.test.js
+// Also the in-app update ("upgrade"), on Linux with tasklist and taskkill emulated.
 // Plain node, no deps, no network. The resource editor itself (resedit) is
 // fetched only by a Windows build; here we check what feeds it: the icon
 // drawn by packaging/windows/make-icon.js, the strings and version numbers
@@ -129,5 +130,76 @@ test('build-sea.js stamps resources before postject injects, and checks after', 
   assert.match(src, /if \(PE_ARCH\) \{\s*const winres/, 'the resource step runs only for a Windows (PE) build');
 });
 
-if (failed) { console.log(`\n${failed} test(s) failed`); process.exit(1); }
-console.log('\nwinexe: all tests passed');
+/* Root cause: the new program was copied over the installed one. On a full
+   disk that left no program at all. (Tried on a small disk with a Linux build
+   of the executable; building one is too slow for this suite.) */
+test('upgrade makes a complete copy of the program before it stops or replaces anything', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'packaging', 'windows', 'sea-main.js'), 'utf8');
+  const body = src.slice(src.indexOf('async function cmdUpgrade('), src.indexOf('async function cmdUninstall('));
+  const at = ['stageSelf(L)', 'stopRunning(L,', 'extractFiles(L.app)', 'swapSelf(L)', 'startDetached(L)'].map((x) => body.indexOf(x));
+  assert.ok(at[0] > 0 && at.every((x, i) => !i || x > at[i - 1]), at.join(' '));
+  assert.ok(!/copyFileSync\(process\.execPath, L\.exe\)/.test(src), 'never copied straight over the installed program');
+});
+
+/* Root cause: the daemon starts the new .exe as "upgrade", so it is part of
+   the tree under the supervisor, and upgrade began by ending that tree
+   (taskkill /T): it killed itself. NodeSignal stayed stopped, on the old
+   version. No Windows here, so "upgrade" is told it runs there, and tasklist
+   and taskkill are done over /proc (/T: every descendant, as Windows does). */
+const SHIM = `
+const cp = require('child_process'), fs = require('fs'), path = require('path');
+if (process.argv[2] === 'upgrade') {
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const stat = (p) => { try { return /^\\d+ \\(.*\\) (\\S) (\\d+)/s.exec(fs.readFileSync('/proc/' + p + '/stat', 'utf8')); } catch { return null; } };
+  const spawnSync = cp.spawnSync;
+  cp.spawnSync = (cmd, args, o) => {
+    if (cmd !== 'tasklist') return spawnSync(cmd, args, o);
+    const pid = Number(/PID eq (\\d+)/.exec(args.join(' '))[1]), s = stat(pid);
+    return { status: 0, stdout: !s || s[1] === 'Z' ? 'INFO: No tasks are running' : '"' + path.basename(fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\\0')[0]) + '","' + pid + '"' };
+  };
+  cp.execFileSync = (cmd, args) => {
+    if (cmd !== 'taskkill') return '';
+    const kill = new Set([Number(args[args.indexOf('/PID') + 1])]);
+    for (let n = 0; args.includes('/T') && n !== kill.size;) { n = kill.size; for (const d of fs.readdirSync('/proc')) { const s = /^\\d+$/.test(d) && stat(d); if (s && kill.has(Number(s[2]))) kill.add(Number(d)); } }
+    const me = kill.delete(process.pid);
+    for (const p of kill) { try { process.kill(p, 'SIGKILL'); } catch { } }
+    if (me) process.kill(process.pid, 'SIGKILL');
+    return '';
+  };
+}`;
+async function upgradeTest() {
+  const os = require('os'), { spawn, spawnSync } = require('child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-winexe-')), L = path.join(tmp, 'inst');
+  const sea = path.join(ROOT, 'packaging', 'windows', 'sea-main.js'), version = () => fs.readFileSync(path.join(L, 'app', 'VERSION'), 'utf8').trim();
+  const log = () => { try { return fs.readFileSync(path.join(L, 'nodesignal.log'), 'utf8'); } catch { return ''; } };
+  fs.mkdirSync(path.join(L, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'shim.js'), SHIM);
+  fs.writeFileSync(path.join(L, 'app', 'nodesignald.js'), '');
+  fs.writeFileSync(path.join(L, 'app', 'VERSION'), '0.0.1');
+  fs.writeFileSync(path.join(L, 'config.json'), JSON.stringify({ nick: 'w', 'web-port': 21791, 'peer-port': 21790, data: path.join(tmp, 'state'), bind: '127.0.0.1', onion: 'off', 'update-check': false }));
+  // supervisor, daemon, and the upgrade the daemon starts (nodesignald.js installUpdate)
+  const env = Object.assign({}, process.env, { NODE_OPTIONS: `--require ${path.join(tmp, 'shim.js')}` });
+  const daemon = `require('child_process').spawn(process.execPath, [${JSON.stringify(sea)}, 'upgrade', '--root', ${JSON.stringify(L)}], { detached: true, stdio: 'ignore' }).unref(); setInterval(() => {}, 1e3);`;
+  const supervisor = `const c = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(daemon)}], { stdio: 'ignore' }); require('fs').writeFileSync(${JSON.stringify(path.join(L, 'nodesignal-daemon.pid'))}, String(c.pid)); setInterval(() => {}, 1e3);`;
+  const sup = spawn(process.execPath, ['-e', supervisor], { stdio: 'ignore', env });
+  fs.writeFileSync(path.join(L, 'nodesignal.pid'), String(sup.pid));
+  try {
+    for (let i = 0; i < 120 && !/upgrade: /.test(log()); i++) await new Promise((r) => setTimeout(r, 250));
+    assert.match(log(), /^upgrade: NodeSignal \S+ is running$/m);
+    assert.notStrictEqual(version(), '0.0.1', 'the new files are in place');
+  } finally {
+    spawnSync(process.execPath, [sea, 'stop', '--root', L], { timeout: 30000 });
+    try { sup.kill('SIGKILL'); } catch { }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+(async () => {
+  const name = 'an in-app update survives stopping the NodeSignal that started it';
+  if (process.platform !== 'linux') console.log(`  skip ${name}: needs Linux /proc`);
+  else {
+    try { await upgradeTest(); console.log('  ok   ' + name); } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + (e && e.message)); }
+  }
+  if (failed) { console.log(`\n${failed} test(s) failed`); process.exit(1); }
+  console.log('\nwinexe: all tests passed');
+})();

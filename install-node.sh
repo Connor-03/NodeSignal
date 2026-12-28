@@ -63,7 +63,9 @@ if ! command -v node >/dev/null 2>&1; then
   echo "Or use the .deb, which includes its own Node.js (see LinuxInstallGuide.txt)."
   exit 1
 fi
-NODE_BIN="$(command -v node)"
+# The program itself, not what PATH has: with asdf, volta, mise or snap that
+# is a small launcher, which only works for the account that set it up.
+NODE_BIN="$(node -p process.execPath)"
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 if [ "$NODE_MAJOR" -lt 18 ]; then
   echo "Node.js $(node --version) is too old; NodeSignal needs 18 or newer."
@@ -72,12 +74,13 @@ fi
 echo "Node.js $(node --version) found at $NODE_BIN."
 NODE_COPY=0
 case "$(readlink -f "$NODE_BIN")" in
-  /home/*|/root/*)
+  /home/*|/root/*|/snap/*)
     # nvm and friends: the nodesignal user cannot reach home folders
-    # (the unit sets ProtectHome=yes), so the service gets its own copy
+    # (the unit sets ProtectHome=yes), and a snap's folder goes with its next
+    # version, so the service gets its own copy
     NODE_COPY=1
-    echo "That is inside a home folder, which the nodesignal service user cannot reach;"
-    echo "a copy of it goes to $DEST/node." ;;
+    echo "The nodesignal service user cannot rely on a program there, so a copy of it"
+    echo "goes to $DEST/node." ;;
 esac
 
 if ! MISSING="$(node setup-core.js --check-files "$SRC")"; then
@@ -137,7 +140,7 @@ if [ -f "$UNIT" ]; then
   sudo systemctl stop nodesignal 2>/dev/null || true
 fi
 echo "Installing files to $DEST..."
-sudo mkdir -p "$DEST"
+sudo install -d -m 0755 "$DEST"   # readable by the service user under any umask
 for f in $FILES; do sudo install -m 0644 "$SRC/$f" "$DEST/$f"; done
 sudo rm -f "$DEST/nodesignal-demo.html"                       # retired demo build
 sudo rm -rf "$DEST/node_modules" "$DEST/package-lock.json"    # no dependencies any more

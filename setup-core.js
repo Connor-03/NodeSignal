@@ -51,14 +51,24 @@ function missingFiles(dir, names) {
 }
 
 /* ------------------------------------------------------------ bitcoin.conf
-   parseConf mirrors how bitcoind reads the file closely enough for discovery:
-   top-level keys plus the [main] section, first value wins, `#` starts a
-   comment. analyzeConf is the strict version used before we ever write. */
-const SECTION_RE = /^\s*\[([A-Za-z0-9_.-]+)\]\s*$/;
+   parseConf(text, chain) gives the options bitcoind takes from the file for
+   one chain (null: the chain the file selects). As in bitcoind: `#` starts a
+   comment; a line in the chain's [section], or with its "signet." prefix,
+   comes before one at the top; the first of several wins (for the chain
+   switches the last); a test chain ignores rpcport and rpcbind at the top;
+   the chain switches count at the top only. analyzeConf is the strict version
+   used before we ever write. */
+const SECTION_RE = /^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$/;
 const KV_RE = /^\s*-?([A-Za-z0-9_.]+)\s*=(.*)$/;
 
-function parseConf(text) {
-  const out = {}; let section = '';
+const CHAIN_SWITCHES = ['testnet', 'testnet4', 'signet', 'regtest'];
+const NOT_FROM_TOP_ON_TEST_CHAINS = ['rpcport', 'rpcbind'];
+// bitcoind's reading of a yes/no option: "option=" is yes, so is any number but 0
+const isOn = (v) => v !== undefined && (v === '' || (parseInt(v, 10) || 0) !== 0);
+
+function parseConf(text, chain = null) {
+  const top = {}, sections = Object.create(null);
+  let section = '';
   for (let line of String(text).split(/\r?\n/)) {
     const hash = line.indexOf('#');
     if (hash >= 0) line = line.slice(0, hash);
@@ -66,16 +76,33 @@ function parseConf(text) {
     if (!line) continue;
     const sec = line.match(SECTION_RE);
     if (sec) { section = sec[1].toLowerCase(); continue; }
-    if (section && section !== 'main') continue;
     const i = line.indexOf('=');
     if (i < 0) continue;
-    const k = line.slice(0, i).trim().replace(/^-/, '').toLowerCase();
-    if (!(k in out)) out[k] = line.slice(i + 1).trim();
+    let k = line.slice(0, i).trim().replace(/^-/, '').toLowerCase(), s = section;
+    const dot = k.indexOf('.');
+    if (!s && dot > 0) { s = k.slice(0, dot); k = k.slice(dot + 1); }
+    const into = s ? (sections[s] = sections[s] || {}) : top;
+    if (!(k in into) || (!s && CHAIN_SWITCHES.includes(k))) into[k] = line.slice(i + 1).trim();
   }
+  const c = chain || chainOf(top);
+  const out = Object.assign({}, top);
+  if (c !== 'main') for (const k of NOT_FROM_TOP_ON_TEST_CHAINS) delete out[k];
+  Object.assign(out, sections[c]);
+  for (const k of ['chain', ...CHAIN_SWITCHES]) { if (k in top) out[k] = top[k]; else delete out[k]; }
   return out;
 }
-function readConf(file) {
-  try { return parseConf(fs.readFileSync(file, 'utf8')); } catch { return null; }
+/* bitcoin.conf as it is read while looking for the node, often as root. Any
+   local account can say which file that is (-conf= of a process it calls
+   bitcoind, a link in its own folder), so a FIFO is not waited on, a device
+   is not read, and no more than CONF_MAX_BYTES is taken. */
+function readConfBytes(file) {
+  const C = fs.constants;
+  const fd = fs.openSync(file, C.O_RDONLY | (C.O_NONBLOCK || 0) | (C.O_NOCTTY || 0));
+  try { return readFd(fd, path.basename(file), CONF_MAX_BYTES); } finally { fs.closeSync(fd); }
+}
+const confReadWhy = (e) => (e.code === 'ETOOBIG' ? 'it is larger than 1 MB' : e.code === 'ENOTPLAIN' ? 'it is not a regular file' : e.code || e.message);
+function readConf(file, chain = null) {
+  try { return parseConf(readConfBytes(file).toString('utf8'), chain); } catch { return null; }
 }
 // Split into lines that keep their own line ending, so a rewrite can preserve
 // every byte it does not mean to change.
@@ -102,20 +129,31 @@ function analyzeConf(buf) {
   if (bad) return { ok: false, error: `line ${bad.idx + 1} is not "key=value", a [section] or a comment` };
   return { ok: true, text, lines, eol: text.includes('\r\n') ? '\r\n' : '\n' };
 }
-// uacomment=nodesignal, or uacomment=nodesignal:<onion> (1.4: where to reach
-// this operator's NodeSignal over Tor, readable by every peer)
-const OUR_UA_RE = /^\s*uacomment\s*=\s*(nodesignal(?::[a-z2-7]{56})?)\s*(#.*)?$/i;
+/* uacomment=nodesignal, or uacomment=nodesignal@<onion> (since 1.4: where to reach
+   this operator's NodeSignal over Tor, readable by every peer). bitcoind
+   refuses to START on a uacomment holding anything but letters, digits,
+   spaces and .,;-_?@ (SAFE_CHARS_UA_COMMENT), or when the whole user agent
+   passes 256 characters, so "@" it is. Builds before that was noticed wrote
+   "nodesignal:<onion>": still recognised, so that "off" removes it and "on"
+   replaces it (uaCommentState says broken). */
+const OUR_UA_RE = /^\s*uacomment\s*=\s*(nodesignal(?:[@:](?:[a-z2-7]{56}(?:-\d{1,5})?|\d{1,5}))?)\s*(#.*)?$/i;
 const isOurUaLine = (l) => l.kind === 'kv' && OUR_UA_RE.test(l.body);
 const uaValueOf = (l) => (OUR_UA_RE.exec(l.body) || [])[1] || null;
-// The comment value for an onion address (with or without ".onion").
-function uaCommentFor(onion) {
-  const id = String(onion || '').replace(/\.onion$/, '');
-  return /^[a-z2-7]{56}$/.test(id) ? `${UA_COMMENT}:${id}` : UA_COMMENT;
+const UA_MAX = 256;       // bitcoind's MAX_SUBVERSION_LENGTH
+const UA_BASE = 64;       // room for "/Satoshi:29.1.0/Knots:20250903/" and its brackets
+// The comment value for an onion address (with or without ".onion") and a peer
+// port, which is named only when it is not the usual 8788:
+// nodesignal, nodesignal@9000, nodesignal@<onion>, nodesignal@<onion>-9000.
+function uaCommentFor(onion, port) {
+  const id = String(onion || '').replace(/\.onion$/, ''), n = Number(port);
+  const odd = Number.isInteger(n) && n > 0 && n < 65536 && n !== 8788 ? n : null;
+  if (/^[a-z2-7]{56}$/.test(id)) return `${UA_COMMENT}@${id}${odd ? '-' + odd : ''}`;
+  return odd ? `${UA_COMMENT}@${odd}` : UA_COMMENT;
 }
 function uaCommentState(confPath) {
   let buf;
-  try { buf = fs.readFileSync(confPath); }
-  catch (e) { return e.code === 'ENOENT' ? { exists: false, on: false } : { exists: true, on: false, unreadable: e.code || e.message }; }
+  try { buf = readConfBytes(confPath); }
+  catch (e) { return e.code === 'ENOENT' ? { exists: false, on: false } : { exists: true, on: false, unreadable: confReadWhy(e) }; }
   const a = analyzeConf(buf);
   if (!a.ok) return { exists: true, on: false, unreadable: a.error };
   let topLevel = true, on = false, inSection = false, value = null;
@@ -123,7 +161,7 @@ function uaCommentState(confPath) {
     if (l.kind === 'section') topLevel = false;
     if (isOurUaLine(l)) { if (topLevel) { on = true; value = uaValueOf(l); } else inSection = true; }
   }
-  return { exists: true, on, inSection, value };
+  return { exists: true, on, inSection, value, broken: !!value && value.includes(':') };
 }
 
 /* ------------------------------------------------------------ editing as the file's owner
@@ -207,8 +245,35 @@ function readFd(fd, name, max) {
 // name, never what a link points at).
 function replaceFileSync(file, data, mode = 0o600) {
   const tmp = `${file}.${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data, { mode, flag: 'wx' });
-  try { fs.renameSync(tmp, file); } catch (e) { try { fs.unlinkSync(tmp); } catch { } throw e; }
+  const fd = fs.openSync(tmp, 'wx', mode);
+  try {
+    try { writeAll(fd, data); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } catch (e) { try { fs.unlinkSync(tmp); } catch { } throw e; }
+}
+/* Every byte of data at offset from, or an error. One fs.writeSync can write
+   less than it was given without failing: on a nearly full disk it stops
+   where the space ends, and only the next one says ENOSPC. */
+function writeAll(fd, data, from = 0) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  for (let off = 0; off < buf.length;) off += fs.writeSync(fd, buf, off, buf.length - off, from + off);
+}
+/* The file behind fd gets the content out in place of old, or keeps old. The
+   file must keep its inode, so there is no new file to rename, and cutting it
+   first would lose the operator's settings when the disk is full. So what
+   makes it longer goes first, after the old end: that is the part that can
+   run out of space, and it is cut off again if it does. The error says
+   damaged: true if even that failed. */
+function rewriteFd(fd, out, old) {
+  try {
+    if (out.length > old.length) { writeAll(fd, out.subarray(old.length), old.length); fs.fsyncSync(fd); }
+    writeAll(fd, out.subarray(0, old.length));
+    if (out.length < old.length) fs.ftruncateSync(fd, out.length);
+    fs.fsyncSync(fd);
+  } catch (e) {
+    try { fs.ftruncateSync(fd, old.length); writeAll(fd, old); fs.fsyncSync(fd); } catch { e.damaged = true; }
+    throw e;
+  }
 }
 
 /* copyStateTree(src, dst): an older install's state folder into the new
@@ -301,10 +366,10 @@ function copyStateTree(src, dst, { maxBytes = COPY_MAX_BYTES } = {}) {
       let fd;
       try { fd = fs.openSync(p, C.O_WRONLY | C.O_CREAT | C.O_EXCL | (C.O_NOFOLLOW || 0), 0o600); }
       catch (e) { skipped.push(`${it.rel} (${e.code === 'EEXIST' ? 'already there, kept' : e.code || e.message})`); continue; }
-      try {
-        let off = 0;
-        while (off < it.data.length) off += fs.writeSync(fd, it.data, off, it.data.length - off);
-      } finally { fs.closeSync(fd); }
+      // half a state.json would stop the daemon, and the next setup would keep it
+      try { writeAll(fd, it.data); }
+      catch (e) { try { fs.unlinkSync(p); } catch { } throw new Error(`${it.rel} could not be written in ${dst} (${e.code || e.message})`); }
+      finally { fs.closeSync(fd); }
       files++;
       if (it.rel === 'state.json') wroteState = true;
     }
@@ -395,9 +460,10 @@ function editConf(confPath, compute, opts = {}) {
       try { fd = fs.openSync(tgt.real, C.O_WRONLY | C.O_CREAT | C.O_EXCL | (C.O_NOFOLLOW || 0), 0o600); }
       catch (e) { throw new Error(`cannot create ${confPath} (${e.code || e.message})`); }
       try {
-        fs.writeSync(fd, r.out);
+        writeAll(fd, r.out);
         if (root && !id && opts.owner) { try { fs.fchownSync(fd, opts.owner.uid, opts.owner.gid); } catch { } }
-      } finally { fs.closeSync(fd); }
+      } catch (e) { try { fs.unlinkSync(tgt.real); } catch { } throw new Error(`cannot create ${confPath} (${e.code || e.message})`); }
+      finally { fs.closeSync(fd); }
       return r.result;
     }
     let fd, writeErr = null;
@@ -422,11 +488,19 @@ function editConf(confPath, compute, opts = {}) {
       const backup = tgt.real + BACKUP_SUFFIX;
       let madeBackup = false;
       try { fs.writeFileSync(backup, buf, { mode: 0o600, flag: 'wx' }); madeBackup = true; }
-      catch (e) { if (e.code !== 'EEXIST') r.result.backupError = e.code || e.message; }   // EEXIST: kept once already
-      const out = Buffer.from(r.out, 'utf8');
-      fs.ftruncateSync(fd, 0);
-      let off = 0;
-      while (off < out.length) off += fs.writeSync(fd, out, off, out.length - off, off);
+      catch (e) {
+        if (e.code !== 'EEXIST') {   // EEXIST: kept once already
+          r.result.backupError = e.code || e.message;
+          try { fs.unlinkSync(backup); } catch { }   // half a copy is not a backup
+        }
+      }
+      try { rewriteFd(fd, Buffer.from(r.out, 'utf8'), buf); }
+      catch (e) {
+        const why = e.code === 'ENOSPC' ? 'the disk is full' : e.code || e.message;
+        if (e.damaged) throw new Error(`cannot write ${confPath} (${why}), and it may be damaged: check it before you restart the node${fs.existsSync(backup) ? ` (a copy from before NodeSignal's first change is ${backup})` : ''}`);
+        if (madeBackup) { try { fs.unlinkSync(backup); } catch { } }
+        throw new Error(`cannot write ${confPath} (${why}); it was left as it was`);
+      }
       r.result.backup = madeBackup ? backup : null;
       return r.result;
     } finally { fs.closeSync(fd); }
@@ -468,6 +542,10 @@ function uaEdit(confPath, buf, on, value) {
       const nl = mine.raw.endsWith('\r\n') ? '\r\n' : mine.raw.endsWith('\n') ? '\n' : '';
       out = a.lines.map((l) => (l === mine ? 'uacomment=' + value + nl : l.raw)).join('');
     }
+    // every other uacomment is in the user agent too, joined with "; "
+    const others = a.lines.filter((l) => l.kind === 'kv' && !isOurUaLine(l)).map((l) => /^\s*-?(?:[a-z0-9]+\.)?uacomment\s*=\s*([^#]*)/i.exec(l.body)).filter(Boolean);
+    const len = others.reduce((n, m) => n + m[1].trim().length + 2, UA_BASE + value.length);
+    if (len > UA_MAX) throw new Error(`refusing to edit ${confPath}: with its other uacomment lines the node's user agent could pass ${UA_MAX} characters, and bitcoind would then not start. Shorten or remove one of them first.`);
     const block = UA_MARKER + a.eol + 'uacomment=' + value + a.eol;
     const raws = a.lines.map((l) => l.raw);
     if (mine) { /* replaced above */ } else if (firstSection < 0) {
@@ -534,14 +612,29 @@ function findRpcBlock(lines) {
   const e = lines.findIndex((l, i) => i > b && l.body.trim() === RPC_END);
   return e < 0 ? { begin: b, end: null } : { begin: b, end: e };
 }
+/* NodeSignal's lines added by hand, as setup asks for where it may not edit
+   the file: rpcauth and rpcwhitelist for its user, at the top level. Returns
+   them without comments, rpcauth first, or null. password: only an rpcauth
+   line that matches it. */
+function handAddedLines(lines, password = null) {
+  const end = lines.findIndex((l) => l.kind === 'section');
+  const top = lines.slice(0, end < 0 ? lines.length : end).filter((l) => l.kind === 'kv').map((l) => l.body.replace(/#.*/, '').trim());
+  const auth = top.filter((x) => new RegExp(`^rpcauth\\s*=\\s*${RPC_USER}:`).test(x));
+  const mine = password === null ? auth[0] : auth.find((x) => rpcAuthMatches(x, RPC_USER, password));
+  const wl = top.find((x) => new RegExp(`^rpcwhitelist\\s*=\\s*${RPC_USER}:`).test(x));
+  return mine && wl ? [mine, wl] : null;
+}
 function rpcAccessState(confPath) {
   let buf;
-  try { buf = fs.readFileSync(confPath); }
-  catch (e) { return e.code === 'ENOENT' ? { exists: false, on: false } : { exists: true, on: false, unreadable: e.code || e.message }; }
+  try { buf = readConfBytes(confPath); }
+  catch (e) { return e.code === 'ENOENT' ? { exists: false, on: false } : { exists: true, on: false, unreadable: confReadWhy(e) }; }
   const a = analyzeConf(buf);
   if (!a.ok) return { exists: true, on: false, unreadable: a.error };
   const blk = findRpcBlock(a.lines);
-  if (!blk) return { exists: true, on: false };
+  if (!blk) {
+    const hand = handAddedLines(a.lines);
+    return hand ? { exists: true, on: true, byHand: true, rpcauth: hand[0], lines: hand } : { exists: true, on: false };
+  }
   if (blk.end === null) return { exists: true, on: false, unreadable: 'the NodeSignal block has no end marker' };
   const inner = a.lines.slice(blk.begin + 1, blk.end).map((l) => l.body);
   return { exists: true, on: true, rpcauth: inner.find((x) => /^\s*rpcauth\s*=/.test(x)) || null, lines: inner };
@@ -571,6 +664,8 @@ function rpcEdit(confPath, buf, password, rpcOpts = {}) {
     const cur = blk ? a.lines.slice(blk.begin + 1, blk.end).map((l) => l.body) : [];
     const auth = cur.find((x) => /^\s*rpcauth\s*=/.test(x));
     if (blk && rpcAuthMatches(auth, RPC_USER, password)) return { result: { changed: false, path: confPath, on: true, lines: cur } };
+    const hand = blk ? null : handAddedLines(a.lines, password);
+    if (hand) return { result: { changed: false, path: confPath, on: true, byHand: true, lines: hand } };
   } else if (!blk) return { result: { changed: false, path: confPath, on: false } };
 
   let block = '';
@@ -653,13 +748,16 @@ function writeRpcRecord(cfgPath, confPath) {
    root. cmdlineWhitelist: whether the running bitcoind has an -rpcwhitelist*
    option (detectBitcoinNode's rpcWhitelistOnCmdline); when the caller does
    not say, Linux looks at the running bitcoind itself.
-   Returns { cfgChanged, result } (result from setRpcAccess). */
+   Returns { cfgChanged, result, previous }: result from setRpcAccess,
+   previous another bitcoin.conf that still holds the block, or null. */
 function installRpcAccess({ cfg, cfgPath, confPath, owner = null, P = (x) => x, cmdlineWhitelist = null }) {
   const cfgChanged = ensureRpcLogin(cfg);
   if (cmdlineWhitelist === null) cmdlineWhitelist = process.platform === 'linux' && linuxProcesses().some((p) => p.rpcWhitelistArgs);
   const result = setRpcAccess(P(confPath), cfg['rpc-pass'], { owner, cmdlineWhitelist });
+  const before = readRpcRecord(P(cfgPath));
   writeRpcRecord(P(cfgPath), confPath);
-  return { cfgChanged, result };
+  const st = before && !samePath(before, confPath) ? rpcAccessState(P(before)) : null;
+  return { cfgChanged, result, previous: st && st.on && !st.byHand ? before : null };
 }
 const RPC_RESTART_TEXT = {
   linux: ['Restart your Bitcoin node so it reads the new rpcauth line. NodeSignal does not do it for you.',
@@ -709,7 +807,7 @@ function replaceFile(file, data, mode, owner = null) {
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), mode);
   try {
-    fs.writeSync(fd, data);
+    writeAll(fd, data);
     if (!IS_WIN) {
       if (owner && typeof process.getuid === 'function' && process.getuid() === 0) { try { fs.fchownSync(fd, owner.uid, owner.gid); } catch { } }
       fs.fchmodSync(fd, mode);
@@ -783,11 +881,24 @@ function looksLikeDatadir(d) { return isDir(d) && DATADIR_MARKERS.some((m) => fs
 function chainOf(conf) {
   if (!conf) return 'main';
   if (conf.chain && CHAIN_SUBDIR[conf.chain] !== undefined) return conf.chain;
-  if (conf.testnet4 === '1') return 'testnet4';
-  if (conf.testnet === '1') return 'test';
-  if (conf.signet === '1') return 'signet';
-  if (conf.regtest === '1') return 'regtest';
+  if (isOn(conf.testnet4)) return 'testnet4';
+  if (isOn(conf.testnet)) return 'test';
+  if (isOn(conf.signet)) return 'signet';
+  if (isOn(conf.regtest)) return 'regtest';
   return 'main';
+}
+// The chain a bitcoind command line selects, or '' when it leaves it to the
+// file: -chain=<name>, or -signet and the like (alone, or with a value).
+function chainArg(args) {
+  const opts = {};
+  for (const a of args) {
+    const m = /^--?(chain|testnet4?|signet|regtest)(?:=(.*))?$/.exec(a);
+    if (m) opts[m[1]] = m[2] === undefined ? '' : m[2];
+  }
+  if (CHAIN_SUBDIR[opts.chain] !== undefined) return opts.chain;
+  delete opts.chain;
+  const c = chainOf(opts);
+  return c === 'main' ? '' : c;
 }
 
 // The data directories the daemon itself knows (nodesignald.js
@@ -841,18 +952,29 @@ function linuxProcesses(root = '') {
       const m = fs.readFileSync(path.join(procDir, pid, 'status'), 'utf8').match(/^Uid:\s+(\d+)/m);
       if (m) uid = Number(m[1]);
     } catch { }
-    // Any account can start a program called bitcoind. One installed by root
-    // (owned by root, writable by nobody else) is "trusted"; null when this
-    // account may not look (another user's process, not running as root).
-    let exeTrusted = null;
+    // Any account can start a program called bitcoind, or give another one
+    // that name (exec -a, prctl). One installed by root (a bitcoin program's
+    // file, owned by root, writable by nobody else) is "trusted"; null when
+    // this account may not look (another user's process, not running as root).
+    let exeTrusted = null, exe = '';
     try {
       const st = fs.statSync(path.join(procDir, pid, 'exe'));
-      exeTrusted = st.isFile() && st.uid === 0 && !(st.mode & 0o022);
+      exe = fs.readlinkSync(path.join(procDir, pid, 'exe')).replace(/ \(deleted\)$/, '');   // deleted: upgraded while it runs
+      exeTrusted = st.isFile() && st.uid === 0 && !(st.mode & 0o022) && PROC_NAMES.has(path.basename(exe));
     } catch (e) { if (e.code !== 'EACCES' && e.code !== 'EPERM' && e.code !== 'ENOENT') exeTrusted = false; }
     // -rpcwhitelist, -rpcwhitelistdefault and their -no forms: setRpcAccess
     // cannot tell from bitcoin.conf alone what rpcwhitelistdefault will be
     const rpcWhitelistArgs = args.slice(1).some((a) => /^--?(no)?rpcwhitelist/i.test(a));
-    out.push({ pid: Number(pid), name: comm, uid, exeTrusted, datadir: argValue(args, 'datadir'), conf: argValue(args, 'conf'), rpcWhitelistArgs });
+    // As bitcoind reads them: a relative -datadir starts at its working
+    // directory, a relative -conf at its data directory.
+    let datadir = argValue(args, 'datadir'), conf = argValue(args, 'conf');
+    if (datadir && !path.isAbsolute(datadir)) { try { datadir = path.join(fs.readlinkSync(path.join(procDir, pid, 'cwd')), datadir); } catch { datadir = ''; } }
+    const u = uid === null ? null : userByUid(uid, root);
+    const home = u && (/^\/snap\//.test(exe) ? path.join(u.home, 'snap', 'bitcoin-core', 'common') : u.home);
+    const defaultDatadir = home ? path.join(home, '.bitcoin') : '';
+    if (conf && !path.isAbsolute(conf)) conf = datadir || defaultDatadir ? path.join(datadir || defaultDatadir, conf) : '';
+    out.push({ pid: Number(pid), name: comm, uid, exeTrusted, datadir, defaultDatadir, conf, rpcWhitelistArgs,
+      chain: chainArg(args), rpcport: Number(argValue(args, 'rpcport')) || null });
   }
   return out;
 }
@@ -913,7 +1035,9 @@ function windowsBinaries(env = process.env) {
    NodeSignal at that "node". So: when a node runs from a program root
    installed, processes running another program are ignored; and a -conf or
    -datadir that belongs to neither root nor the process's own user is
-   ignored. Each is noted in how (lines starting "ignored"). */
+   ignored. That leaves an account running the root-installed bitcoind with
+   files of its own: see nodeAccounts. Each is noted in how (lines starting
+   "ignored"). */
 function trustedProcesses(processes, R, how) {
   let list = processes;
   if (list.some((p) => p.exeTrusted === true)) {
@@ -938,11 +1062,44 @@ function trustedProcesses(processes, R, how) {
   });
 }
 
+/* nodeAccounts: several accounts run a node; whose is meant? Any account can
+   run the root-installed bitcoind on files of its own, so the program does
+   not tell. Root's own node, or one whose data directory is in
+   /var/lib/bitcoind or /var/lib/bitcoin (only root can make that folder),
+   comes before the others, which are then ignored. Accounts on the same
+   footing cannot be told apart from here, and a wrong guess would edit one
+   account's bitcoin.conf and take NodeSignal's RPC address from it. Nodes
+   whose files are not on this filesystem (containers) do not count.
+   Returns { list, uids, sure }: the processes kept, the accounts running
+   them, and whether they are root's choice (the first kind). */
+function nodeAccounts(list, R, how) {
+  const rank = (p) => {
+    const conf = p.conf && readConf(R(p.conf), p.chain || null);
+    const dir = p.datadir || (conf && conf.datadir) || p.defaultDatadir;
+    let st = null;
+    try { st = fs.statSync(R(dir)); } catch { }
+    if (!conf && !(dir && st && st.isDirectory())) return -1;
+    if (p.uid === 0) return 1;
+    const inSystem = !!dir && SYSTEM_DATADIRS.some((s) => path.posix.resolve(dir) === s || path.posix.resolve(dir).startsWith(s + '/'));
+    return inSystem && st && st.uid === p.uid ? 1 : 0;
+  };
+  const ranks = new Map(list.map((p) => [p, p.uid === null ? -1 : rank(p)]));
+  const top = Math.max(-1, ...ranks.values());
+  const keep = list.filter((p) => ranks.get(p) === top || ranks.get(p) === -1);
+  for (const p of list) if (!keep.includes(p)) how.push(`ignored ${p.name} (pid ${p.pid}): another account runs it, and a system-wide node runs here`);
+  return { list: keep, uids: new Set(top < 0 ? [] : keep.filter((p) => ranks.get(p) === top).map((p) => p.uid)), sure: top === 1 };
+}
+function accountName(uid, root = '') { const u = userByUid(uid, root); return u ? u.name : 'uid ' + uid; }
+
 /* detectBitcoinNode: is a Bitcoin node (Core or Knots) installed here, and
    where does it keep its data? Never throws.
    Returns { installed, datadirs, datadir, confPath, cookiePath, chain,
              rpcUrl, rpcconnectIgnored, owner, running, processes, binaries,
-             how, rpcWhitelistOnCmdline }. rpcUrl is always on this machine.
+             how, rpcWhitelistOnCmdline, confInUse, ambiguous }. rpcUrl is
+   always on this machine. confInUse: a running node reads confPath.
+   ambiguous: more than one account has a node and nothing tells which is
+   meant; datadir and confPath are then null.
+   opts.confPath: the operator already said which bitcoin.conf it is.
    opts.root lets tests point the Linux scan at a fake filesystem. */
 async function detectBitcoinNode(opts = {}) {
   const platform = opts.platform || process.platform;
@@ -954,18 +1111,17 @@ async function detectBitcoinNode(opts = {}) {
   let processes = [];
   try { processes = platform === 'win32' ? await windowsProcesses() : (platform === 'linux' ? linuxProcesses(root) : []); }
   catch { processes = []; }
-  if (platform === 'linux') processes = trustedProcesses(processes, R, ignored);
+  let uids = new Set(), sure = false;   // the accounts whose node this may be
+  if (platform === 'linux') ({ list: processes, uids, sure } = nodeAccounts(trustedProcesses(processes, R, ignored), R, ignored));
+  const live = platform === 'linux' ? uids.size > 0 : processes.length > 0;
+  const dirOf = (p) => p.datadir || p.defaultDatadir || '';
 
   const candidates = [];
   const confCandidates = [];
   for (const p of processes) {
     how.push(`${p.name} is running (pid ${p.pid})`);
     if (p.conf) confCandidates.push(p.conf);
-    if (p.datadir) candidates.push(p.datadir);
-    else if (platform === 'linux' && p.uid !== null) {
-      const u = userByUid(p.uid, root);
-      if (u) candidates.push(path.join(u.home, '.bitcoin'));
-    }
+    if (dirOf(p)) candidates.push(dirOf(p));
   }
   if (platform === 'win32') {
     try { candidates.push(...await windowsRegistryDatadirs()); } catch { }
@@ -980,7 +1136,7 @@ async function detectBitcoinNode(opts = {}) {
     confCandidates.push('/etc/bitcoin/bitcoin.conf');
   }
   // a datadir= line in a system-wide conf counts too
-  for (const c of confCandidates) {
+  for (const c of [...confCandidates, ...(opts.confPath ? [opts.confPath] : [])]) {
     const conf = readConf(R(c));
     if (conf && conf.datadir) candidates.push(conf.datadir);
   }
@@ -1001,8 +1157,8 @@ async function detectBitcoinNode(opts = {}) {
   datadirs.sort((a, b) => score(b) - score(a));
   function score(d) {
     let s = 0;
-    if (processes.some((p) => p.datadir && samePath(p.datadir, d, platform))) s += 4;
-    else if (!processes.length && isSystemDatadir(d)) s += 8;
+    if (processes.some((p) => dirOf(p) && samePath(dirOf(p), d, platform))) s += 4;
+    else if (!live && isSystemDatadir(d)) s += 8;
     if (isDir(R(path.join(d, 'blocks')))) s += 2;
     if (isFile(R(path.join(d, '.cookie')))) s += 1;
     return s;
@@ -1013,16 +1169,47 @@ async function detectBitcoinNode(opts = {}) {
     if (platform !== 'linux' || !SYSTEM_DATADIRS.includes(path.posix.resolve(d))) return false;
     return !(canSwitchIds() && unsafeFolder(R(path.dirname(d))));
   }
-  const datadir = datadirs[0] || null;
+  let datadir = datadirs[0] || null;
+  // An account whose node is stopped right now counts by the chain in its
+  // folder: whoever happens to run one is not always who the operator means.
+  // (Not root's folder beside a running node: a leftover, and no attacker's.)
+  if (platform === 'linux' && !sure && datadir && !(!live && isSystemDatadir(datadir))) {
+    for (const d of datadirs) {
+      if (!isDir(R(path.join(d, 'blocks')))) continue;
+      try { const u = fs.statSync(R(d)).uid; if (u !== 0 || !live) uids.add(u); } catch { }
+    }
+  }
+  let accounts = uids.size > 1 ? [...uids].map((u) => accountName(u, root)) : null;
 
   let confPath = null;
-  for (const c of [...confCandidates.filter((x) => processes.some((p) => p.conf === x)),
-    ...(datadir ? [path.join(datadir, 'bitcoin.conf')] : []), ...confCandidates]) {
-    if (c && isFile(R(c))) { confPath = c; break; }
+  if (opts.confPath) {
+    confPath = opts.confPath;
+    const given = readConf(R(confPath)), dir = path.dirname(confPath);
+    datadir = (given && given.datadir) || (looksLikeDatadir(R(dir)) ? dir : null);
+    accounts = null;
+  } else if (accounts && !live && isFile(R('/etc/bitcoin/bitcoin.conf'))) {
+    confPath = '/etc/bitcoin/bitcoin.conf';   // the system-wide one decides
+    datadir = null;
+    accounts = null;
+  } else if (accounts) {
+    datadir = null;
+    ignored.push(`ignored every bitcoin.conf found: more than one account has a Bitcoin node here (${accounts.join(', ')}), and NodeSignal cannot tell which one is yours. Name its file: sudo nodesignal rpc-access add --bitcoin-conf <its bitcoin.conf>, then sudo nodesignal setup --redetect`);
+  } else {
+    for (const c of [...confCandidates.filter((x) => processes.some((p) => p.conf === x)),
+      ...(datadir ? [path.join(datadir, 'bitcoin.conf')] : []), ...confCandidates]) {
+      if (c && isFile(R(c))) { confPath = c; break; }
+    }
   }
-  const conf = confPath ? readConf(R(confPath)) : null;
-  const effectiveDatadir = (conf && conf.datadir) || datadir;
-  const chain = chainOf(conf);
+  // The running node that reads this file: what its command line says about
+  // the chain and the RPC port comes before the file.
+  const realOf = (f) => { try { return fs.realpathSync(R(f)); } catch { return R(f); } };
+  const readers = confPath ? processes.filter((p) => (p.conf || dirOf(p)) && samePath(realOf(p.conf || path.join(dirOf(p), 'bitcoin.conf')), realOf(confPath), platform))
+    : (processes.length === 1 && !accounts ? processes : []);
+  const node = readers.find((p) => !p.chain) || readers[0] || null;
+  const conf = confPath ? readConf(R(confPath), (node && node.chain) || null) : null;
+  const effectiveDatadir = (node && node.datadir) || (conf && conf.datadir) || datadir;
+  const chain = (node && node.chain) || chainOf(conf);
+  const cmdPort = (node && node.rpcport) || 0;
   let cookiePath = null;
   if (conf && conf.rpccookiefile) {
     cookiePath = path.isAbsolute(conf.rpccookiefile) ? conf.rpccookiefile
@@ -1030,7 +1217,7 @@ async function detectBitcoinNode(opts = {}) {
   } else if (effectiveDatadir) {
     cookiePath = path.join(effectiveDatadir, CHAIN_SUBDIR[chain], '.cookie');
   }
-  const confPort = (conf && Number(conf.rpcport)) || CHAIN_PORT[chain];
+  const confPort = cmdPort || (conf && Number(conf.rpcport)) || CHAIN_PORT[chain];
   let host = '127.0.0.1', port = confPort, rpcconnectIgnored = null;
   // rpcconnect=host or host:port (rpcport wins over its port, as in
   // bitcoin-cli). Only this machine: setup writes the result as rpc-url, and
@@ -1040,7 +1227,7 @@ async function detectBitcoinNode(opts = {}) {
     const hp = splitHostPort(conf.rpcconnect);
     if (isLoopbackHost(hp.host)) {
       host = hp.host.replace(/^\[|\]$/g, '');
-      if (hp.port && !(conf && Number(conf.rpcport))) port = hp.port;
+      if (hp.port && !cmdPort && !Number(conf.rpcport)) port = hp.port;
     } else rpcconnectIgnored = conf.rpcconnect;
   }
   const rpcUrl = `http://${host.includes(':') ? '[' + host + ']' : host}:${port}`;
@@ -1048,12 +1235,13 @@ async function detectBitcoinNode(opts = {}) {
     ignored.push(`ignored rpcconnect=${String(rpcconnectIgnored).replace(/[^\x20-\x7e]/g, '?')} in ${confPath}: it is not this machine, so NodeSignal uses ${rpcUrl} and never sends its RPC login elsewhere by itself (for a node on another machine, set rpc-url in NodeSignal's config by hand)`);
   }
   // The daemon applies rpcport= from bitcoin.conf by itself, but knows nothing
-  // of test chains or rpcconnect=, so only then must installers write rpc-url.
-  const rpcUrlNeeded = host !== '127.0.0.1' || port !== confPort || !!(chain !== 'main' && !(conf && conf.rpcport));
+  // of test chains, rpcconnect= or bitcoind's command line, so only then must
+  // installers write rpc-url.
+  const rpcUrlNeeded = host !== '127.0.0.1' || port !== confPort || !!cmdPort || !!(chain !== 'main' && !(conf && conf.rpcport));
 
   const binaries = platform === 'win32' ? windowsBinaries(env) : (platform === 'linux' ? linuxBinaries(root) : []);
   for (const d of datadirs) how.push(`data directory ${d}`);
-  if (confPath) how.push(`config ${confPath}`);
+  if (confPath && isFile(R(confPath))) how.push(`config ${confPath}`);
   for (const b of binaries) how.push(`program ${b}`);
   how.push(...ignored);
 
@@ -1064,7 +1252,7 @@ async function detectBitcoinNode(opts = {}) {
       if (!p) continue;
       try { const st = fs.statSync(R(p)); uid = st.uid; gid = st.gid; break; } catch { }
     }
-    if (uid === null) { const pr = processes.find((p) => p.uid !== null); if (pr) uid = pr.uid; }
+    if (uid === null && !accounts) { const pr = node || processes.find((p) => p.uid !== null); if (pr) uid = pr.uid; }
     if (uid !== null) {
       const u = userByUid(uid, root);
       owner = { uid, gid: gid !== null ? gid : (u ? u.gid : uid), username: u ? u.name : null, home: u ? u.home : null };
@@ -1072,10 +1260,11 @@ async function detectBitcoinNode(opts = {}) {
   }
 
   return {
-    installed: !!(datadirs.length || confPath || binaries.length || processes.length),
+    installed: !!(datadirs.length || (confPath && isFile(R(confPath))) || binaries.length || processes.length),
     datadirs, datadir, confPath, cookiePath, chain, rpcUrl, rpcUrlNeeded, rpcconnectIgnored, owner,
     running: processes.length > 0, processes, binaries, how,
-    rpcWhitelistOnCmdline: processes.some((p) => p.rpcWhitelistArgs),
+    rpcWhitelistOnCmdline: (readers.length ? readers : processes).some((p) => p.rpcWhitelistArgs),
+    confInUse: !!(confPath && readers.length), ambiguous: !!accounts,
   };
 }
 // "host", "host:port", "[v6]" or "[v6]:port"; a bare IPv6 address has no port
@@ -1506,7 +1695,7 @@ const OPT_IN_TEXT = {
 };
 
 module.exports = {
-  VERSION_FALLBACK: '1.4.0',
+  VERSION_FALLBACK: '1.5.0',
   IS_WIN, UA_COMMENT, UA_MARKER, BACKUP_SUFFIX, OPT_IN_TEXT,
   RPC_USER, RPC_METHODS, RPC_BEGIN, RPC_END,
   generateRpcPassword, makeRpcAuth, rpcAuthMatches, rpcAccessState, setRpcAccess, nodeConfPath,
@@ -1516,7 +1705,7 @@ module.exports = {
   lockDownFile, writeConfig, readConfig, chownIfRoot,
   ownerIdentity, asOwner, unsafeFolder, readPlainFileSync, replaceFileSync, editConf,
   readPasswd, userByUid, readGroups, setGroupMember,
-  detectBitcoinNode, daemonDataDirs, samePath, chainOf,
+  detectBitcoinNode, daemonDataDirs, samePath, chainOf, CHAIN_PORT,
   findRpcAuth, rpcCall, rpcCheck, checkNode, rpcHint,
   portFree, tailscaleAddr, httpGetJson, waitForHealth, webUrl,
   defaultConfigPath, createPrompter, termStyle, uaCommentFor,

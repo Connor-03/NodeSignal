@@ -240,10 +240,12 @@ async function main() {
     if (await core.portFree(pp, ph === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1')) {
       warn(`Nothing is listening on ${px}. Start Tor before using NodeSignal.`);
     } else ok(`Tor SOCKS proxy reachable at ${px}`);
-    info('Tor reaches the daemon over localhost. Add to your torrc:');
+    info('Tor reaches the daemon over localhost. Add to your torrc (with the peer port you choose below, if not 8788):');
     say(`      ${C.cyn}HiddenServiceDir /var/lib/tor/nodesignal/${C.r}`);
     say(`      ${C.cyn}HiddenServicePort 8788 127.0.0.1:8788${C.r}`);
-    say(`      ${C.cyn}HiddenServicePort 8789 127.0.0.1:8789${C.r}`);
+    // the console would answer anyone who has this address: they write the
+    // Host header themselves, so its localhost-only check does not stop them
+    info('Only the peer port. Never add the web port (8789): this address goes to other operators.');
     info('Then restart Tor and share the .onion from that directory. No port forwarding.');
   } else {
     warn('Clearnet publishes the link between your identity and your node IP.');
@@ -291,7 +293,8 @@ async function main() {
   const confPath = det.confPath || (det.datadir ? path.join(det.datadir, 'bitcoin.conf') : null);
   let advertise = false;
   const ua = confPath ? core.uaCommentState(confPath) : { on: false };
-  if (ua.on) ok('Your node already advertises NodeSignal (uacomment=nodesignal).');
+  if (ua.broken) warn(`bitcoin.conf has uacomment=${ua.value}: bitcoind does not start with ":" in it. Say yes below to replace it, or remove that line.`);
+  if (ua.on && !ua.broken) ok('Your node already advertises NodeSignal (uacomment=nodesignal).');
   else if (confPath && !ua.unreadable) {
     for (const l of core.OPT_IN_TEXT.advertise.slice(1)) info(l);
     advertise = await askYesNo(core.OPT_IN_TEXT.advertise[0], false);

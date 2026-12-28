@@ -28,12 +28,13 @@ root_only_folders() {
 
 # Delete the lines from the begin marker to the end marker (and the blank
 # line setup put between the block and a following [section]). Rewritten in
-# place with cat so bitcoin.conf keeps its owner, mode and inode. A begin
+# place so bitcoin.conf keeps its owner, mode and inode: written over, then
+# cut to its new length, never emptied first (the disk may be full). A begin
 # marker with no end marker is left alone rather than guessed at.
 # bitcoin.conf may be a link and its folder belongs to the node's user, so
 # root never reads or writes it through a path that user controls: the work
 # runs as the real file's owner (setpriv, from util-linux), awk writing into
-# a file root opened and cat reading it back from a root-opened redirect. A
+# a file root opened and dd reading it back from a root-opened redirect. A
 # root-owned file is rewritten as root only when no other account can change
 # a folder above it.
 remove_rpc_block() {
@@ -77,7 +78,7 @@ remove_rpc_block() {
     echo "Left $conf alone: it could not be read as its owner. $by_hand"
     return 0
   fi
-  if ! $as sh -c 'cat > "$1"' sh "$real" < "$tmp"; then
+  if ! $as sh -c 'dd of="$1" bs=64k conv=notrunc 2>/dev/null && truncate -s "$2" -- "$1"' sh "$real" "$(stat -c %s -- "$tmp")" < "$tmp"; then
     rm -f "$tmp"
     echo "Could not rewrite $conf as its owner. $by_hand"
     return 0
