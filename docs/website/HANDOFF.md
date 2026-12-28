@@ -7,9 +7,9 @@ feature are for verification; they do not need to appear on the site.
 
 ## What changed since the 1.4 handoff
 
-Publish these once 1.5.0 is the latest release on GitHub (check
-https://github.com/Connor-03/NodeSignal/releases/latest first). Everything not
-listed here is as before.
+1.5.0 was released on 28 December 2026 and is the latest release
+(https://github.com/Connor-03/NodeSignal/releases/tag/v1.5.0), so all of this
+can go live. Everything not listed here is as before.
 
 - **The story is clearer: NodeSignal is a second layer above Bitcoin.**
   Bitcoin finds the operators, NodeSignal carries the messages. The section
@@ -223,7 +223,7 @@ Every line was checked in the code; the reference is where.
   for an operator who cannot be reached right now. The relay cannot read them
   (X25519 and ChaCha20-Poly1305, the sender proven to the recipient only), and
   since 1.5 it is not told who wrote them: they are left under a key used once
-  and padded to a round size. They expire after 7 days. The sender sees where
+  and padded to a round size. (A relay still on 1.4 is told.) They expire after 7 days. The sender sees where
   the message waits, then "delivered" once it was collected. (`mailbox.js`;
   `nodesignald.js`: `depositAt`, `relayTo`; `tests/overlay.test.js`)
 - An operator with no reachable address can still share a contact link: it
@@ -279,8 +279,8 @@ Every line was checked in the code; the reference is where.
   version exists (through Tor while its onion is up) and shows it in the
   console with its notes. It installs only a release signed with a release
   key the installed copy ships with, and never anything older. A copy that
-  ships without such a key (1.4.0 did) announces new versions without
-  installing them. (`updater.js`; `nodesignald.js`: `checkForUpdate`, `installUpdate`;
+  ships without such a key (1.4.0 and 1.5.0 do) announces new versions
+  without installing them. (`updater.js`; `nodesignald.js`: `checkForUpdate`, `installUpdate`;
   `cli.js`: `update-apply`)
 
 **Check it yourself, or with your own AI agent (1.4)**
@@ -367,7 +367,7 @@ From `SECURITY-CRITIQUE.md` and the project guide. These belong on the site.
   join that room and read it from then on.
 - **A relay sees who gets mail**, when, and a rounded size, though not what it
   says or who wrote it. It does see the sender's IP address unless they use
-  Tor.
+  Tor. A relay that still runs 1.4 is also told who wrote.
 - **A message to someone whose key is not pinned yet goes to the first
   NodeSignal that proves a key at that address** (trust on first use).
   Behind a shared IP that can be someone else. A contact link or QR code
@@ -400,7 +400,8 @@ From `SECURITY-CRITIQUE.md` and the project guide. These belong on the site.
 - **Older peers:** an operator still on 1.2 has to upgrade: 1.5 no longer
   speaks that handshake.
 - **In-app installs** work only from a copy that ships a release signing key.
-  1.4.0 has none, so 1.5.0 is installed by hand.
+  Neither 1.4.0 nor 1.5.0 has one: they announce a new version, and you
+  install it by hand.
 
 ## Install
 
@@ -488,8 +489,8 @@ NodeSignal's secrets.
 
 State these honestly, or keep them off the site.
 
-- **1.5.0:** check that it is the latest release before you publish this
-  text. The `releases/latest/download/...` links always serve the latest one.
+- **1.5.0 has not been run beside a real Bitcoin node yet**, only in tests
+  with a mock node.
 - **In-app updates have not run for real.** The path is tested against signed
   fake releases (`tests/update-apply.test.js`).
 - **Not run on real Windows.** CI builds the .exe and runs its selftest on a
@@ -497,8 +498,8 @@ State these honestly, or keep them off the site.
   Windows PC with a real node.
 - **Not run on real arm64 hardware** (Raspberry Pi or other). The arm64 .deb
   is built in CI but not installed or run there.
-- **Run on one real Linux node** (amd64, beside several other programs that
-  use the node's RPC). Otherwise the tests use a mock node (`tests/mock-node.js`) that applies rpcauth and
+- **1.3 was installed on one real Linux node** (amd64, beside several other
+  programs that use the node's RPC). Otherwise the tests use a mock node (`tests/mock-node.js`) that applies rpcauth and
   rpcwhitelist the way bitcoind does. Pruned-node support is by code
   reading (only three methods, none needs block history), not tested on a
   pruned node.
@@ -531,7 +532,7 @@ sample data. Do not present any of it as real activity. Regenerate with
 |---|---|---|---|
 | `desktop-constellation.webp` | 1600 x 1000 | Your node's real peers, placed by latency. The green rings run NodeSignal and answered. | NodeSignal's Network page: the operator's node in the centre of a map, peers on latency rings coloured by implementation, and beside it a card with two layers, NodeSignal in green above Bitcoin in orange, over a searchable peer list. |
 | `desktop-constellation-tooltip.webp` | 1280 x 800 | What a contact's node reported over a read-only handshake on port 8333. | Peer map with a card for the contact kiwi-relay: Bitcoin Knots version, ping, height, user agent, online on NodeSignal, one unread message. |
-| `desktop-chat.webp` | 1280 x 800 | A conversation with another node operator, encrypted daemon to daemon. | Messages page: a conversation with an online contact, five delivered messages about running Bitcoin Knots, and a panel with the connection, the pinned key and the contact's Bitcoin node. |
+| `desktop-chat.webp` | 1280 x 800 | A conversation with another node operator, encrypted daemon to daemon. | Messages page: a conversation with an online contact, five short messages about running Bitcoin Knots, and a panel with the connection, the pinned key and the contact's Bitcoin node. |
 | `desktop-key-change-review.webp` | 1280 x 800 | A changed key is refused until you compare both fingerprints. | Warning that a different key answered for a contact, with the pinned and the shown fingerprint and buttons to accept the new key or keep the old key. |
 | `desktop-chat-retrying.webp` | 1280 x 800 | Undelivered messages say why, and retry on their own. | A sent message marked not delivered yet, with the reason (nothing listening on the peer port), the time of the next try, and links to try now or cancel. |
 | `desktop-history-locked.webp` | 1280 x 800 | With a passphrase set, history stays sealed on disk and new messages still arrive. | Conversation with the history locked: each message reads locked, with an Unlock button above. |
